@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+settings.json
+*.safe
+*.bin
+上传中转/
+明文工作区/
