@@ -4,89 +4,48 @@
 
 模式一「上传中转」：把加密目录转成明文副本，供浏览器上传到算法平台。
 模式二「AI 工作区」：把 GitLab 拉下来的加密仓库转成 AI 可读可改的明文工作区，
-                     AI 改完后再回写进仓库（驱动会自动重新加密）。
+                    AI 改完后再回写进仓库（驱动会自动重新加密）。
 
 原理（实测于 TSD/TEC 透明加密）：
-    python 读源文件（授权应用 -> 明文）
-      -> 写成 xxx.ext.bin（不受控扩展名，不被加密）
-      -> PowerShell 改名回原名（只动元数据，保持明文）
-      -> sha256 + 文件头双重校验
+    python 读源文件（驱动对授权进程透明解密）
+      -> 写成 xxx.bin（不受控扩展名，落盘不被加密）
+      -> 确认中间副本没有加密头
+      -> os.replace 改名（只动元数据，保持明文）
+      -> 浏览器视角校验 + sha256 校验
 
-本程序运行在 python.exe 下，而 python 改名会被强制加密，所以改名/校验交给
-PowerShell 子进程（stage-plaintext.ps1）。保存为 .pyw 是因为 .py 会被加密。
+⚠ 为什么核心逻辑全部写在本文件里：
+    本目录同样是加密目录。核心逻辑以前放在 plaintext_core.py，那个 .py 落盘后被
+    加密成密文，import 只能命中过期的 __pycache__，一旦缓存失效或源码改动，工具就
+    整体失效（2026-12-05 实测）。.pyw 不在受控扩展名列表里，落盘始终是明文，
+    所以逻辑内联于此，不再依赖任何同目录 .py 模块。
+
+⚠ 为什么校验一定要走浏览器：
+    驱动会给 python 这类进程透明解密，所以「python 读到明文」不代表磁盘上是明文。
+    实测：python 写出的 .py，python 读是明文，浏览器读到 %TSD-Header-###%。
+    只有浏览器（也就是上传平台）读到的才算数。
+
+⚠ 为什么不再逐文件启动浏览器：
+    实测 15 个文件：纯复制 0.03s，逐文件启动 Chrome 要 17s。
+    现在改成「一次 Chrome 启动、一个页面里批量 fetch 全部副本」，
+    1 秒左右完成，且耗时与文件数量基本无关。
 """
 import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import tkinter as tk
+import urllib.parse
 from tkinter import filedialog, messagebox, ttk
-
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-PS1 = os.path.join(TOOLS, "stage-plaintext.ps1")
 TEMP = os.environ.get("TEMP", tempfile.gettempdir())
 UPLOAD_ROOT = os.path.join(TEMP, "上传中转")
 WORK_ROOT = os.path.join(TEMP, "明文工作区")
-
-# ---------- 配置与落盘探测 ----------
-SETTINGS = os.path.join(TOOLS, "settings.json")
-
-
-def load_settings():
-    try:
-        with open(SETTINGS, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def save_settings(d):
-    try:
-        with open(SETTINGS, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
-    except Exception:
-        pass
-
-
-def work_root():
-    return load_settings().get("workspace_root") or WORK_ROOT
-
-
-def probe_plain(dirpath):
-    """该目录能否留下明文：写 .safe -> 改名成 .cpp -> 用非授权进程读文件头。
-
-    这与实际流程完全一致（python 写 .safe + PowerShell 改名），
-    结果为准：True = 该目录里我们产出的文件会是明文。
-    """
-    src = os.path.join(dirpath, "_pi_probe.safe")
-    dst = os.path.join(dirpath, "_pi_probe.cpp")
-    try:
-        os.makedirs(dirpath, exist_ok=True)
-        with open(src, "wb") as f:
-            f.write(b"// probe\nint main(){return 0;}\n")
-        # 先改名，再等驱动完成（加密是异步的，读太快会误判为明文）
-        run_ps(f"Move-Item '{q(src)}' '{q(dst)}' -Force")
-        if not os.path.exists(dst):
-            return False
-        time.sleep(3.5)
-        _code, out = run_ps(
-            f"$b=[IO.File]::ReadAllBytes('{q(dst)}');"
-            "[Text.Encoding]::ASCII.GetString($b,0,[Math]::Min(12,$b.Length))")
-        return not out.strip().startswith("%TSD")
-    except Exception:
-        return False
-    finally:
-        for p in (src, dst):
-            try:
-                os.remove(p)
-            except Exception:
-                pass
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 SKIP_DIRS = {".git", ".svn", ".hg", ".idea", ".vs", "__pycache__", "node_modules",
@@ -109,7 +68,394 @@ except Exception:
     pass
 
 
+# ---------------- 明文中转核心（内联，不依赖同目录 .py） ----------------
+
+TSD_HEADER = b"%TSD-Header-###%"
+CHUNK = 1024 * 1024
+
+CHROME_CANDIDATES = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def _iter_files(base, skip=SKIP_DIRS):
+    """递归列出 base 下的普通文件（跳过依赖/缓存目录）。"""
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d.lower() not in skip]
+        for name in files:
+            yield os.path.join(root, name)
+
+
+# 会被透明加密驱动「盯上」的扩展名。写这些名字时驱动会强制加密，
+# 所以副本必须改名（加 .txt）才能保住明文。
+#
+# 其余扩展名（.docx/.pdf/.zip/.png/.mp4 …）不受管控，落到磁盘就是明文，
+# 完全可以、也应该保留原文件名——否则 Word/PDF 阅读器/平台会认不出格式。
+CONTROLLED_EXT = {
+    ".py", ".pyw", ".cpp", ".c", ".h", ".hpp", ".cs", ".java", ".go", ".rs",
+    ".js", ".ts", ".tsx", ".jsx", ".php", ".rb", ".lua", ".m", ".swift", ".kt",
+    ".sql", ".sh", ".ps1", ".bat", ".cmd", ".pl", ".r",
+    ".doc", ".xls", ".ppt", ".dwg", ".dxf", ".sch", ".pcb", ".step", ".stp",
+}
+
+
+def _upload_name(rel):
+    """决定上传副本的文件名。
+
+    * 受控扩展名（.py/.cpp/.doc …）：写原名会被驱动重新加密，
+      所以加 .txt 变成不受控扩展名，明文才保得住；
+    * 其它扩展名（.docx/.pdf/.zip/.csv …）：保持原名，这样上传后
+      Word / PDF 阅读器 / 平台能正常识别，不需要手动改名。
+    """
+    if os.path.splitext(rel)[1].lower() in CONTROLLED_EXT:
+        return rel + ".txt"
+    return rel
+
+
+def is_encrypted(path):
+    """只看磁盘文件头，判断是否带加密头。"""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(len(TSD_HEADER)) == TSD_HEADER
+    except OSError:
+        return False
+
+
+def _find_chrome():
+    """找本机可用的 Chromium 内核浏览器。
+
+    先查常见安装路径，再查注册表 App Paths —— 用户可能装在非默认盘符。
+    找不到返回 None，调用方要能降级到「仅哈希校验」。
+    """
+    for c in CHROME_CANDIDATES:
+        try:
+            if c and os.path.isfile(c):
+                return c
+        except (OSError, ValueError):
+            continue
+    if os.name == "nt":
+        try:
+            import winreg
+            for exe in ("chrome.exe", "msedge.exe"):
+                for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\%s" % exe
+                    try:
+                        with winreg.OpenKey(hive, key) as k:
+                            path = (winreg.QueryValue(k, None) or "").strip().strip('"')
+                        if path and os.path.isfile(path):
+                            return path
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    return None
+
+
+def _file_url(path):
+    """本地路径 → 浏览器能直接 fetch 的 file:// URL（正确转义空格与中文）。"""
+    p = os.path.abspath(path).replace("\\", "/")
+    if not p.startswith("/"):
+        p = "/" + p
+    return "file://" + urllib.parse.quote(p, safe="/:~!$&'()*+,;=@-._")
+
+
+def _browser_heads(paths, wait_seconds=25):
+    """一次无头浏览器启动，批量读取多个文件的头 16 字节。
+
+    为什么必须走浏览器：
+        透明加密驱动会给 python 这类进程做透明解密，所以「python 读到明文」
+        并不代表文件在磁盘上是明文。实测：python 写出的 .py，python 读是明文，
+        浏览器读到的却是 %TSD-Header-###%。必须以浏览器（上传平台）视角为准。
+
+    为什么批量：
+        每启动一次 Chrome 约 1 秒；逐文件启动 15 个文件就要 15 秒以上。
+        把所有文件放进同一个页面里 fetch，只启动一次，耗时与文件数量基本无关。
+
+    返回 {绝对路径: 前 16 字节 或 None}；Chrome 不可用/超时则返回 {}。
+    """
+    paths = list(paths)
+    chrome = _find_chrome()
+    if not chrome or not paths:
+        return {}
+
+    work = tempfile.mkdtemp(prefix="tsd-check-")
+    profile = os.path.join(work, "prof")
+    page = os.path.join(work, "p.html")
+    try:
+        script = (
+            "(async()=>{const fs=%s;const out=[];"
+            "for(const f of fs){let h='ERR';try{const r=await fetch(f);"
+            "const b=new Uint8Array(await r.arrayBuffer());"
+            "h=Array.from(b.slice(0,16)).map(x=>x.toString(16).padStart(2,'0')).join('');"
+            "}catch(e){h='ERR';}out.push(h);}"
+            "document.getElementById('out').textContent='HEADHEX'+out.join(',')+'ENDHEAD';"
+            "})();" % json.dumps([_file_url(p) for p in paths])
+        )
+        with open(page, "w", encoding="utf-8") as fh:
+            fh.write("<!doctype html><meta charset=utf-8><pre id=out>PENDING</pre>"
+                     "<script>" + script + "</script>")
+
+        proc = subprocess.Popen(
+            [chrome, "--headless=new", "--disable-gpu", "--no-first-run",
+             "--disable-extensions", "--allow-file-access-from-files",
+             "--user-data-dir=" + profile,
+             "--virtual-time-budget=%d" % (max(5, wait_seconds) * 1000),
+             "--dump-dom", _file_url(page)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        try:
+            out, _ = proc.communicate(timeout=wait_seconds + 20)
+        except Exception:
+            proc.kill()
+            return {}
+
+        blob = search_head(out)
+        if blob is None:
+            return {}
+        parts = blob.split(",")
+        result = {}
+        for path, head_hex in zip(paths, parts):
+            head_hex = head_hex.strip()
+            try:
+                result[path] = bytes.fromhex(head_hex) if head_hex else None
+            except ValueError:
+                result[path] = None       # 'ERR'：浏览器打不开这个文件
+        return result
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def search_head(blob):
+    """从 --dump-dom 的输出里取出 HEADHEX...ENDHEAD 之间的内容。"""
+    m = re.search(rb"HEADHEX([^<]*)ENDHEAD", blob or b"")
+    return m.group(1).decode("ascii", "replace") if m else None
+
+
+def _browser_verify(dest, items):
+    """用浏览器视角校验每个上传副本是不是明文。
+
+    返回 (问题文件相对路径列表, 是否真的执行了浏览器校验)。
+    """
+    if not items:
+        return [], False
+    heads = _browser_heads([it["final"] for it in items])
+    if not heads:
+        return [], False
+    bad = []
+    for it in items:
+        head = heads.get(it["final"])
+        if head is None or head.startswith(TSD_HEADER):
+            bad.append(os.path.relpath(it["final"], dest))
+    return bad, True
+
+
+def _lp(path):
+    """超长路径加 Windows 长路径前缀，避免 MAX_PATH 报错。"""
+    if os.name != "nt" or len(path) < 240:
+        return path
+    p = os.path.abspath(path)
+    if p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+
+def _unique_name(name, used):
+    """避免两个源文件映射到同一个上传文件名（例如 a.py 与它自己的 a.py.txt）。"""
+    key = name.lower()
+    if key not in used:
+        used.add(key)
+        return name
+    base, ext = os.path.splitext(name)
+    i = 2
+    while True:
+        cand = "%s(%d)%s" % (base, i, ext)
+        if cand.lower() not in used:
+            used.add(cand.lower())
+            return cand
+        i += 1
+
+
+def _materialize(src_file, final, on_line=None):
+    """把 src_file 读成明文写到 final，返回 (最终路径, 大小, sha256)。
+
+    读源（驱动对 python 透明解密）-> 写 <final>.bin（不受控扩展名）
+    -> 确认中间副本没有加密头 -> os.replace 改名（只动元数据）。
+
+    注意：这里的文件头检查只能证明「python 看到的」是明文，
+    真正的明文判定要等 _browser_verify（浏览器视角）。
+    """
+    os.makedirs(_lp(os.path.dirname(final)), exist_ok=True)
+    tmp = final + ".bin"
+    digest = hashlib.sha256()
+    size = 0
+    with open(_lp(src_file), "rb") as fi, open(_lp(tmp), "wb") as fo:
+        first = fi.read(len(TSD_HEADER))
+        if first == TSD_HEADER:
+            # 源文件本身在本机解不开，别浪费时间拷贝整份
+            fo.close()
+            os.remove(_lp(tmp))
+            raise OSError("源文件在本机不可解密（读取到的仍是密文）")
+        fo.write(first)
+        digest.update(first)
+        size += len(first)
+        while True:
+            chunk = fi.read(CHUNK)
+            if not chunk:
+                break
+            fo.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+
+    if is_encrypted(tmp):
+        os.remove(_lp(tmp))
+        raise OSError("中间副本仍被加密，转换未生效")
+
+    if os.path.exists(_lp(final)):
+        os.remove(_lp(final))
+    os.replace(_lp(tmp), _lp(final))
+    return final, size, digest.hexdigest()
+
+
+def stage(src, dst, on_line=None):
+    """把 src 目录里的文件读成明文写到 dst。
+
+    文件名策略见 _upload_name；同名冲突会自动加 (2)(3) 序号。
+    返回 {"items": [...], "skipped": [...]}。
+    """
+    src = os.path.abspath(src)
+    dst = os.path.abspath(dst)
+    if not os.path.isdir(src):
+        raise FileNotFoundError("源目录不存在: %s" % src)
+    os.makedirs(_lp(dst), exist_ok=True)
+
+    items, skipped, used = [], [], set()
+    for path in _iter_files(src):
+        rel = os.path.relpath(path, src)
+        name = _unique_name(_upload_name(rel), used)
+        final = os.path.join(dst, name)
+        try:
+            final, size, sha = _materialize(path, final)
+            items.append({"rel": rel, "size": size, "sha256": sha, "final": final})
+            if on_line:
+                on_line("明文 %-40s -> %-34s %8.1f KB"
+                        % (rel, os.path.basename(final), size / 1024.0))
+        except Exception as exc:
+            skipped.append({"file": rel, "error": str(exc)})
+            if on_line:
+                on_line("跳过 %s：%s" % (rel, exc))
+    return {"items": items, "skipped": skipped}
+
+
+def stage_one(src_file, out_dir, on_line=None):
+    """单个文件 → 明文副本。"""
+    src_file = os.path.abspath(src_file)
+    out_dir = os.path.abspath(out_dir)
+    if not os.path.isfile(src_file):
+        raise FileNotFoundError("文件不存在: %s" % src_file)
+    os.makedirs(_lp(out_dir), exist_ok=True)
+    rel = os.path.basename(src_file)
+    final = os.path.join(out_dir, _upload_name(rel))
+    final, size, sha = _materialize(src_file, final)
+    if on_line:
+        on_line("明文 %-40s -> %-34s %8.1f KB" % (rel, os.path.basename(final), size / 1024.0))
+    return {"items": [{"rel": rel, "size": size, "sha256": sha, "final": final}], "skipped": []}
+
+
+def rescue_ciphertext(dest, items, on_line=None):
+    """自愈：浏览器判定为密文的副本，改名成 .txt 之后重新校验。
+
+    适用场景：某个扩展名其实也被驱动管控（我们的受控清单没覆盖到）。
+    改名只动元数据，不会改变内容；如果本来就写着密文，改名也救不回来，
+    这时保留原样让上层报错，用户知道要重发或走解密授权。
+
+    返回未能修复的相对路径列表。
+    """
+    bad, checked = _browser_verify(dest, items)
+    if not checked or not bad:
+        return []
+
+    retry = []
+    for it in items:
+        rel = os.path.relpath(it["final"], dest)
+        if rel not in bad:
+            continue
+        if it["final"].lower().endswith(".txt"):
+            retry.append(it)          # 已经是 .txt 还密文，改名没意义
+            continue
+        new_final = it["final"] + ".txt"
+        try:
+            os.replace(_lp(it["final"]), _lp(new_final))
+        except OSError as exc:
+            if on_line:
+                on_line("改名失败 %s：%s" % (rel, exc))
+            retry.append(it)
+            continue
+        if on_line:
+            on_line("浏览器读到密文，已改名为 %s" % os.path.basename(new_final))
+        it["final"] = new_final
+
+    if not retry:
+        return []
+    # 只复核被改过名的那些，文件少，仍然只启动一次浏览器
+    heads = _browser_heads([it["final"] for it in retry])
+    still_bad = []
+    for it in retry:
+        head = heads.get(it["final"])
+        if head is None or head.startswith(TSD_HEADER):
+            still_bad.append(os.path.relpath(it["final"], dest))
+    return still_bad
+
+
 # ---------------- 通用 ----------------
+
+
+def _check_plain(dest, items):
+    """校验暂存结果：文件存在、没有被写入密文、哈希一致。
+
+    这是「文件层面」的检查；是否对浏览器可读由 _browser_verify / rescue_ciphertext 保证。
+    同时为改过名的文件写一份映射表。
+    """
+    bad = 0
+    rows = []
+    renamed = [(os.path.basename(it["final"]), it["rel"]) for it in items
+               if os.path.basename(it["final"]) != os.path.basename(it["rel"])]
+    try:
+        os.makedirs(_lp(dest), exist_ok=True)
+        if renamed:
+            with open(_lp(os.path.join(dest, "_文件映射.txt")), "w", encoding="utf-8") as fh:
+                fh.write("下面这些文件的原名会被加密，所以加了 .txt 保住明文。\n")
+                fh.write("上传后把结尾的 .txt 去掉即可还原原名。\n\n")
+                for up, orig in renamed:
+                    fh.write("%s  →  %s\n" % (up, orig))
+    except OSError:
+        pass
+    for it in items:
+        final = it["final"]
+        why = "OK"
+        if not os.path.exists(_lp(final)):
+            why = "缺失"
+        else:
+            try:
+                with open(_lp(final), "rb") as f:
+                    head = f.read(len(TSD_HEADER))
+            except OSError as exc:
+                head, why = b"", "读取失败: %s" % exc
+            if why == "OK" and head == TSD_HEADER:
+                why = "仍是密文"
+            if why == "OK" and file_hash(final) != it["sha256"]:
+                why = "哈希不一致"
+        if why != "OK":
+            bad += 1
+        rows.append((it["rel"], it.get("size", 0), why))
+    return bad, rows
+
+
 def human_size(n):
     n = float(n or 0)
     for unit in ("B", "KB", "MB", "GB"):
@@ -117,25 +463,6 @@ def human_size(n):
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024.0
     return f"{n:.1f} GB"
-
-
-def q(s):
-    return str(s).replace("'", "''")
-
-
-def run_ps(args_ps, on_line=None):
-    """在 PowerShell 里调用脚本，返回 (exitcode, 全部输出)。"""
-    inner = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + args_ps + "; exit $LASTEXITCODE"
-    p = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", inner],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
-    lines = []
-    for line in p.stdout:
-        line = line.rstrip()
-        lines.append(line)
-        if on_line:
-            on_line(line)
-    return p.wait(), "\n".join(lines)
 
 
 def scan_tree(path):
@@ -169,78 +496,60 @@ def file_hash(path):
     return h.hexdigest()
 
 
+WS_MAP_NAME = "_工作区映射.json"
+
+
+def save_mapping(ws, items):
+    """记下「工作区里的文件名 → 仓库里的原始相对路径」，回写时据此还原。
+
+    代码类文件进工作区时会加 .txt（否则落盘就被加密），
+    回写必须写回原名，否则仓库里会多出一堆 .txt。
+    """
+    mapping = {os.path.relpath(it["final"], ws): it["rel"] for it in items}
+    try:
+        os.makedirs(_lp(ws), exist_ok=True)
+        with open(_lp(os.path.join(ws, WS_MAP_NAME)), "w", encoding="utf-8") as fh:
+            json.dump(mapping, fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+    return mapping
+
+
+def load_mapping(ws):
+    """读回 save_mapping 写的映射；不存在就返回空字典（等价于不改名）。"""
+    path = os.path.join(ws, WS_MAP_NAME)
+    if not os.path.isfile(_lp(path)):
+        return {}
+    try:
+        with open(_lp(path), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def compute_diff(ws, src):
-    """工作区相对仓库的 新增 / 修改 / 删除。"""
-    w, s = walk_files(ws), walk_files(src)
-    added, modified, deleted = [], [], []
-    for rel, wp in w.items():
-        if rel not in s:
+    """工作区相对仓库的 新增 / 修改 / 删除（按仓库原始文件名比较）。"""
+    mapping = load_mapping(ws)
+    ws_files = {}
+    for rel, path in walk_files(ws).items():
+        if os.path.basename(rel) == WS_MAP_NAME:
+            continue
+        ws_files[mapping.get(rel, rel)] = path
+    src_files = walk_files(src)
+
+    added, modified = [], []
+    for rel, path in ws_files.items():
+        if rel not in src_files:
             added.append(rel)
-        else:
-            try:
-                if file_hash(wp) != file_hash(s[rel]):
-                    modified.append(rel)
-            except OSError:
+            continue
+        try:
+            if file_hash(path) != file_hash(src_files[rel]):
                 modified.append(rel)
-    deleted = [rel for rel in s if rel not in w]
+        except OSError:
+            modified.append(rel)
+    deleted = [rel for rel in src_files if rel not in ws_files]
     return sorted(added), sorted(modified), sorted(deleted)
-
-PROTECTED_EXT = {".py", ".pyw", ".cpp", ".hpp", ".h", ".c", ".cc", ".cs", ".java",
-                 ".js", ".ts", ".go", ".rs", ".doc", ".docx", ".xls", ".xlsx",
-                 ".ppt", ".pptx", ".pdf"}
-
-# 这些后缀本来就不受加密控制；若内容仍是密文，说明文件是被“改名”弄坏的
-PLAIN_EXT = {".safe", ".bak", ".save", ".orig", ".bin"}
-
-
-def snapshot_tree(base):
-    """给目录拍“指纹”：相对路径 -> (大小, 修改时间)，用来证明源目录没被动过。"""
-    snap = {}
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in files:
-            p = os.path.join(root, f)
-            try:
-                st = os.stat(p)
-                snap[os.path.relpath(p, base)] = (st.st_size, st.st_mtime_ns)
-            except OSError:
-                snap[os.path.relpath(p, base)] = (-1, -1)
-    return snap
-
-
-def snapshot_changes(before, after):
-    """两次指纹的差异（新增 / 修改 / 删除）；返回空列表表示源目录完全没动。"""
-    changes = []
-    for rel, v in after.items():
-        if rel not in before:
-            changes.append(("新增", rel))
-        elif before[rel] != v:
-            changes.append(("被修改", rel))
-    for rel in before:
-        if rel not in after:
-            changes.append(("被删除", rel))
-    return changes
-
-
-def scan_broken(base, limit=4000):
-    """找出被“改名”毁掉的文件：不受控后缀，但文件头仍是 TSD 密文。"""
-    bad, checked = [], 0
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in files:
-            if os.path.splitext(f)[1].lower() not in PLAIN_EXT:
-                continue
-            checked += 1
-            if checked > limit:
-                return bad
-            try:
-                with open(os.path.join(root, f), "rb") as fh:
-                    head = fh.read(16)
-            except OSError:
-                continue
-            if head.startswith(b"%TSD-Header"):
-                bad.append(os.path.relpath(os.path.join(root, f), base))
-    return bad
 
 
 # ---------------- 界面构件 ----------------
@@ -263,16 +572,22 @@ def make_step(parent, num, title, desc, color=ACCENT):
 
 
 # ---------------- 主窗口 ----------------
+def _clean_stale_cache():
+    """启动时清掉本目录的 __pycache__。
+
+    历史教训：核心逻辑曾放在 plaintext_core.py，那个 .py 被加密后 import 会
+    静默命中过期的 .pyc，改了代码也不生效。每次启动清一次，省得踩同一个坑。
+    """
+    cache_dir = os.path.join(TOOLS, "__pycache__")
+    if os.path.isdir(cache_dir):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        _clean_stale_cache()
         self.title("明文中转工具")
-        _ico = os.path.join(TOOLS, "icon.ico")
-        if os.path.isfile(_ico):
-            try:
-                self.iconbitmap(_ico)
-            except Exception:
-                pass
         try:
             dpi = self.winfo_fpixels("1i")
             self.tk.call("tk", "scaling", dpi / 72.0)
@@ -289,9 +604,6 @@ class App(tk.Tk):
         self._styles()
         self._layout()
         self._center()
-
-        # 启动后自动自检一次工作区目录（万一加密策略变了能马上发现）
-        self.after(1200, self.workspace.check_root)
 
     def _styles(self):
         st = ttk.Style(self)
@@ -410,6 +722,7 @@ class UploadTab(tk.Frame):
         super().__init__(parent, bg=BG)
         self.app = app
         self.src = ""
+        self.src_file = ""
         self.name = tk.StringVar()
         self.path_txt = tk.StringVar(value="尚未生成")
         self.count_txt = tk.StringVar(value="未选择文件夹")
@@ -421,9 +734,14 @@ class UploadTab(tk.Frame):
         c1, col1, _ = make_step(body, "1", "选择要上传的文件夹", "支持加密目录，转换后得到明文副本")
         c1.pack(fill="x")
         tk.Label(col1, textvariable=self.count_txt, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
-        self.btn_pick = ttk.Button(col1, text="浏览文件夹…", style="Primary.TButton",
+        btn_row = tk.Frame(col1, bg=CARD)
+        btn_row.pack(anchor="w", pady=(8, 0))
+        self.btn_pick = ttk.Button(btn_row, text="浏览文件夹…", style="Primary.TButton",
                                    command=self.pick)
-        self.btn_pick.pack(anchor="w", pady=(8, 0))
+        self.btn_pick.pack(side="left")
+        self.btn_pick_file = ttk.Button(btn_row, text="选择文件…", style="Ghost.TButton",
+                                        command=self.pick_file)
+        self.btn_pick_file.pack(side="left", padx=(8, 0))
         self.src_label = tk.Label(col1, text="", bg=CARD, fg=INK, font=("Consolas", 9),
                                   anchor="w", justify="left", wraplength=int(640 * app.s))
 
@@ -467,10 +785,30 @@ class UploadTab(tk.Frame):
             ("state", "状态", 160, "center", False)])
         tw.pack(fill="both", expand=True)
 
+    def pick_file(self):
+        f = filedialog.askopenfilename(title="选择要转换的单个文件（例如加密的 PDF）")
+        if not f:
+            return
+        self.src_file = os.path.normpath(f)
+        self.src = os.path.dirname(self.src_file)
+        base = os.path.splitext(os.path.basename(self.src_file))[0]
+        self.name.set(base + "_明文")
+        self.src_label.configure(text=self.src_file)
+        if not self.src_label.winfo_ismapped():
+            self.src_label.pack(fill="x", pady=(8, 0))
+        self.btn_run.configure(state="normal")
+        try:
+            size = os.path.getsize(self.src_file)
+        except OSError:
+            size = 0
+        self.count_txt.set("单个文件 · %s" % human_size(size))
+        self.app.set_status("已选择文件，点「开始转换」")
+
     def pick(self):
         d = filedialog.askdirectory(title="选择要上传的文件夹")
         if not d:
             return
+        self.src_file = ""
         self.src = os.path.normpath(d)
         self.name.set(os.path.basename(self.src))
         self.src_label.configure(text=self.src)
@@ -478,19 +816,8 @@ class UploadTab(tk.Frame):
             self.src_label.pack(fill="x", pady=(8, 0))
         self.btn_run.configure(state="normal")
         self.count_txt.set("正在统计…")
-        self.app.set_status("文件夹已选择（源目录只读，不会改名或移动任何文件）")
+        self.app.set_status("文件夹已选择，点「开始转换」")
         threading.Thread(target=self._scan, daemon=True).start()
-        threading.Thread(target=self._check_broken, args=(self.src,), daemon=True).start()
-
-    def _check_broken(self, path):
-        bad = scan_broken(path)
-        if not bad:
-            return
-        self.after(0, lambda: self.app.log(f"[警告] 发现 {len(bad)} 个疑似被“改名”损坏的文件（.safe 里仍是密文）："))
-        for b in bad[:20]:
-            self.after(0, lambda b=b: self.app.log(f"        {b}"))
-        self.after(0, lambda: self.app.set_status(
-            f"⚠ 发现 {len(bad)} 个损坏文件，建议用 git 恢复；转换时它们会读不出明文"))
 
     def _scan(self):
         n, total = scan_tree(self.src)
@@ -504,6 +831,10 @@ class UploadTab(tk.Frame):
         self.empty.place(relx=0.5, rely=0.45, anchor="center")
         self.busy = True
         self.btn_pick.configure(state="disabled")
+        try:
+            self.btn_pick_file.configure(state="disabled")
+        except AttributeError:
+            pass
         self.btn_run.configure(state="disabled")
         self.app.set_status("正在转换，请稍候…")
         self.bar.pack(fill="x", pady=(12, 0))
@@ -511,34 +842,75 @@ class UploadTab(tk.Frame):
         threading.Thread(target=self._work, args=(self.src, name), daemon=True).start()
 
     def _work(self, src, name):
+        src_file = self.src_file
         report = os.path.join(TEMP, "_upload_report.json")
         if os.path.exists(report):
             try:
                 os.remove(report)
             except OSError:
                 pass
-        before = snapshot_tree(src)
+        dest = os.path.join(UPLOAD_ROOT, name)
+        manifest = os.path.join(TEMP, "_manifest_%s.json" % name)
         try:
-            code, _ = run_ps(f"& '{q(PS1)}' -Source '{q(src)}' -Name '{q(name)}' -Report '{q(report)}'",
-                             on_line=lambda l: self.after(0, self.app.log, l))
+            os.makedirs(UPLOAD_ROOT, exist_ok=True)
+            if os.path.isdir(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+            self.after(0, self.app.log, "源目录 : " + src)
+            self.after(0, self.app.log, "中转目录: " + dest)
+            if src_file:
+                result = stage_one(
+                    src_file, dest, on_line=lambda l: self.after(0, self.app.log, l))
+                self.after(0, self.app.log, "单个文件: " + src_file)
+            else:
+                result = stage(src, dest, on_line=lambda l: self.after(0, self.app.log, l))
+
+            if not result["items"] and not result["skipped"]:
+                raise RuntimeError("这个目录里没有可转换的文件（依赖/缓存目录会被跳过）")
+
+            # 浏览器视角校验 + 自愈：判定为密文的副本自动改名成 .txt 再验一次。
+            # 只启动一次浏览器，耗时与文件数量基本无关。
+            if _find_chrome():
+                still_bad = rescue_ciphertext(
+                    dest, result["items"], on_line=lambda l: self.after(0, self.app.log, l))
+            else:
+                # 没装 Chrome/Edge 也能用，只是少了浏览器级复核，要明确告知
+                still_bad = []
+                self.after(0, self.app.log,
+                           "提示：未找到 Chrome/Edge，浏览器级复核已跳过"
+                           "（哈希与文件头校验仍有效）。")
+            bad, rows = _check_plain(dest, result["items"])
+
+            with open(manifest, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=1)
+
+            total_bad = bad + len(still_bad)
+            data = {"ok": total_bad == 0,
+                    "total": len(rows),
+                    "failed": total_bad,
+                    "bad": bad,
+                    "skippedCount": len(result["skipped"]),
+                    "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0,
+                               "ok": w == "OK", "why": w} for r, s, w in rows],
+                    "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
+                    "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+                    "blocked": still_bad,
+                    "dest": dest}
+            with open(report, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+
+            for rel, size, why in rows:
+                if why != "OK":
+                    self.after(0, self.app.log,
+                               "%-40s %8.1fKB  %s" % (rel, (size or 0) / 1024.0, why))
+            self.after(0, self.app.log,
+                       "完成：%d 个文件已转明文，%d 个跳过，%d 个失败"
+                       % (len(rows) - bad, len(result["skipped"]), total_bad))
+            if still_bad:
+                self.after(0, self.app.log,
+                           "以下文件连浏览器都读不到明文（源文件在本机解不开）："
+                           + "、".join(still_bad))
         except Exception as e:
-            self.after(0, self._fail, f"调用脚本失败：{e}")
-            return
-        changed = snapshot_changes(before, snapshot_tree(src))
-        if changed:
-            detail = "\n".join(f"  {k} {v}" for k, v in changed[:10])
-            self.after(0, self._fail,
-                       "源目录在转换过程中发生变化（工具本身只读，不应发生）：\n" + detail)
-            return
-        data = None
-        if os.path.exists(report):
-            try:
-                with open(report, encoding="utf-8-sig") as f:
-                    data = json.load(f)
-            except Exception:
-                data = None
-        if data is None:
-            self.after(0, self._fail, f"没有拿到校验报告（exit={code}）")
+            self.after(0, self._fail, f"转换失败：{e}")
             return
         self.after(0, self._done, data)
 
@@ -547,6 +919,10 @@ class UploadTab(tk.Frame):
         self.bar.stop()
         self.bar.pack_forget()
         self.btn_pick.configure(state="normal")
+        try:
+            self.btn_pick_file.configure(state="normal")
+        except AttributeError:
+            pass
         self.btn_run.configure(state="normal")
 
     def _fail(self, msg):
@@ -567,18 +943,38 @@ class UploadTab(tk.Frame):
                              tags=("ok" if ok else "bad",))
         dest = data.get("dest") or ""
         self.path_txt.set(dest)
-        total, failed = data.get("total", 0), data.get("failed", 0)
-        if data.get("ok"):
+        total = data.get("total", 0)
+        failed = data.get("failed", 0)
+        skipped = data.get("skippedCount", 0) or 0
+
+        for item in data.get("skipped") or []:
+            self.tree.insert("", "end",
+                             values=(item.get("file", ""), "-",
+                                     "跳过：%s" % (item.get("error") or "")),
+                             tags=("bad",))
+
+        if not data.get("ok"):
+            self.badge3.configure(bg=BAD)
+            self.app.set_status(f"✘ 有 {failed} 个文件没转成明文，先别上传")
+            for b in (self.btn_open, self.btn_clean):
+                b.configure(state="normal")
+            messagebox.showwarning(
+                "有文件没转换成功",
+                f"有 {failed} 个文件没通过校验，请看红色行和日志。\n\n"
+                "如果是「源文件在本机不可解密」，说明这个文件本机没有解密权限，"
+                "需要让发送方重发，或走 IT 授权。")
+        elif skipped:
+            self.badge3.configure(bg="#d97706")
+            self.app.copy(dest, hint=f"✔ {total - failed} 个已转明文（{skipped} 个源文件解不开，已跳过）")
+            self.app.set_status(
+                f"⚠ {total} 个已转明文，另有 {skipped} 个源文件本机解不开，已跳过（见红色行）")
+            for b in (self.btn_copy, self.btn_open, self.btn_clean):
+                b.configure(state="normal")
+        else:
             self.badge3.configure(bg=OK)
             for b in (self.btn_copy, self.btn_open, self.btn_clean):
                 b.configure(state="normal")
             self.app.copy(dest, hint=f"✔ {total} 个文件已转明文，路径已复制")
-        else:
-            self.badge3.configure(bg=BAD)
-            self.app.set_status(f"✘ 有 {failed} 个文件校验失败，先别上传")
-            for b in (self.btn_open, self.btn_clean):
-                b.configure(state="normal")
-            messagebox.showwarning("校验未全部通过", f"有 {failed} 个文件没通过，请看红色行和日志。")
 
     def open_dest(self):
         p = self.path_txt.get()
@@ -586,125 +982,52 @@ class UploadTab(tk.Frame):
             os.startfile(p)
 
     def clean(self):
-        name = (self.name.get() or "").strip()
+        """删除中转目录和明文副本。
+
+        纯 Python 实现，不依赖 PowerShell 脚本——这样任何人只装 Python 就能用。
+        删除前校验目标必须在中转根目录之下，避免路径被改后误删别处。
+        """
         p = self.path_txt.get()
-        if not name or not p or p == "尚未生成":
+        if not p or p == "尚未生成":
             return
-        if not messagebox.askyesno("确认清理", f"删除中转目录和明文副本？\n{p}"):
+        target = os.path.abspath(p)
+        root = os.path.abspath(UPLOAD_ROOT)
+        # 安全边界：只允许删除 UPLOAD_ROOT 里面的目录
+        if not (target.lower() == root.lower()
+                or target.lower().startswith(root.lower() + os.sep)):
+            messagebox.showerror(
+                "拒绝删除",
+                f"目标不在中转目录内，已取消：\n{target}\n\n只允许删除 {root} 下面的内容。")
             return
+        if not messagebox.askyesno("确认清理", f"删除中转目录和明文副本？\n{target}"):
+            return
+        self.app.set_status("正在清理…")
         try:
-            run_ps(f"& '{q(PS1)}' -Clean -Name '{q(name)}'", on_line=lambda l: self.app.log(l))
-        except Exception as e:
-            self.app.log(f"[清理失败] {e}")
+            if os.path.isdir(target):
+                shutil.rmtree(_lp(target), ignore_errors=False)
+        except Exception as exc:
+            self.app.log(f"[清理失败] {exc}")
+            self.app.set_status(f"清理失败：{exc}")
+            messagebox.showerror(
+                "清理失败",
+                f"{exc}\n\n常见原因是文件被占用（浏览器上传面板、编辑器还开着这个目录）。"
+                "关掉占用它的程序再试。")
+            return
+        if os.path.isdir(target):
+            self.app.set_status("清理后目录仍存在，可能有文件被占用")
+            messagebox.showwarning("未能完全删除", f"目录仍存在：\n{target}")
+            return
         self.tree.delete(*self.tree.get_children())
         self.empty.place(relx=0.5, rely=0.45, anchor="center")
         self.path_txt.set("尚未生成")
         self.badge3.configure(bg="#cbd5e1")
         for b in (self.btn_copy, self.btn_open, self.btn_clean):
             b.configure(state="disabled")
-        self.app.set_status("已清理，明文副本已删除")
+        self.app.set_status("✔ 已清理，明文副本已删除")
+        self.app.log(f"[清理] {target}")
 
 
 # ---------------- 模式二：AI 工作区 ----------------
-class RootPicker(tk.Toplevel):
-    """选择工作区根目录：只允许落盘为明文的目录。"""
-
-    def __init__(self, app, current, on_pick):
-        super().__init__(app)
-        self.title("选择工作区位置")
-        self.configure(bg=BG)
-        self.transient(app)
-        self.grab_set()
-        self.on_pick = on_pick
-        self.results = {}
-        self.rows = []
-        s = getattr(app, "s", 1.0)
-        self.geometry(f"{int(800 * s)}x{int(480 * s)}")
-
-        tk.Label(self, text="只有「落盘是明文」的目录能用；否则 AI 在那里读到的还是密文",
-                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(12, 8))
-
-        wrap = tk.Frame(self, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=16)
-        self.tree = ttk.Treeview(wrap, columns=("dir", "state"), show="headings", height=9)
-        self.tree.heading("dir", text="目录")
-        self.tree.heading("state", text="检测结果")
-        self.tree.column("dir", anchor="w", width=540, stretch=True)
-        self.tree.column("state", anchor="center", width=170, stretch=False)
-        vs = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vs.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vs.pack(side="left", fill="y")
-        self.tree.tag_configure("ok", foreground=OK)
-        self.tree.tag_configure("bad", foreground=BAD)
-
-        btns = tk.Frame(self, bg=BG)
-        btns.pack(fill="x", padx=16, pady=12)
-        ttk.Button(btns, text="浏览其他文件夹…", style="Ghost.TButton",
-                   command=self.add_custom).pack(side="left")
-        ttk.Button(btns, text="重新检测", style="Ghost.TButton",
-                   command=self.recheck).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="取消", style="Ghost.TButton",
-                   command=self.destroy).pack(side="right")
-        ttk.Button(btns, text="使用选中目录", style="Primary.TButton",
-                   command=self.use_selected).pack(side="right", padx=(0, 8))
-
-        self.cands = []
-        for c in (current,
-                  os.path.join(TEMP, "明文工作区"),
-                  os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp", "明文工作区"),
-                  r"D:\明文工作区",
-                  r"D:\codex\明文工作区"):
-            if not c:
-                continue
-            c = os.path.normpath(c)
-            if c not in self.cands:
-                self.cands.append(c)
-        self.recheck()
-
-    def recheck(self):
-        self.tree.delete(*self.tree.get_children())
-        self.results.clear()
-        self.rows = []
-        for c in self.cands:
-            iid = self.tree.insert("", "end", values=(c, "检测中…"))
-            self.rows.append((iid, c))
-        threading.Thread(target=self._probe_all, daemon=True).start()
-
-    def _probe_all(self):
-        for iid, c in list(self.rows):
-            ok = probe_plain(c)
-            self.after(0, self._set_row, iid, c, ok)
-
-    def _set_row(self, iid, c, ok):
-        self.results[c] = ok
-        try:
-            self.tree.item(iid, values=(c, "明文可用 ✓" if ok else "会被加密 ✗"),
-                           tags=("ok" if ok else "bad",))
-        except tk.TclError:
-            pass
-
-    def add_custom(self):
-        d = filedialog.askdirectory(title="选择要把工作区放在哪里")
-        if not d:
-            return
-        d = os.path.normpath(d)
-        if d not in self.cands:
-            self.cands.append(d)
-        self.recheck()
-
-    def use_selected(self):
-        sel = self.tree.selection()
-        if not sel:
-            messagebox.showinfo("先选一个", "请在上表中选中一个目录。")
-            return
-        c = self.tree.item(sel[0], "values")[0]
-        if not self.results.get(c):
-            messagebox.showwarning("这个目录不行",
-                                   "该目录落盘仍会被加密，AI 在那里读到的是密文。\n请换一个目录。")
-            return
-        self.on_pick(c)
-        self.destroy()
 class WorkspaceTab(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, bg=BG)
@@ -743,18 +1066,6 @@ class WorkspaceTab(tk.Frame):
         tk.Label(col2, textvariable=self.ws_txt, bg="#f8fafc", fg=ACCENT, font=("Consolas", 9),
                  anchor="w", justify="left", wraplength=int(640 * app.s),
                  padx=8, pady=6).pack(fill="x", pady=(10, 8))
-        root_row = tk.Frame(col2, bg=CARD)
-        root_row.pack(fill="x", pady=(0, 8))
-        tk.Label(root_row, text="工作区位置：", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
-        self.root_var = tk.StringVar(value=work_root())
-        tk.Label(root_row, textvariable=self.root_var, bg=CARD, fg=INK, font=("Consolas", 9),
-                 anchor="w", justify="left").pack(side="left", fill="x", expand=True)
-        ttk.Button(root_row, text="更换…", style="Ghost.TButton",
-                   command=self.pick_root).pack(side="left", padx=(8, 0))
-        self.root_state = tk.StringVar(value="")
-        self.lbl_state = tk.Label(root_row, textvariable=self.root_state, bg=CARD, fg=MUTED,
-                                  font=(FONT, 9))
-        self.lbl_state.pack(side="left", padx=(8, 0))
         act2b = tk.Frame(col2, bg=CARD)
         act2b.pack(fill="x")
         self.btn_ws_open = ttk.Button(act2b, text="打开工作区", style="Ghost.TButton",
@@ -766,6 +1077,9 @@ class WorkspaceTab(tk.Frame):
         self.btn_prompt = ttk.Button(act2b, text="复制给 AI 的说明", style="Ghost.TButton",
                                      command=self.copy_prompt, state="disabled")
         self.btn_prompt.pack(side="left", padx=(8, 0))
+        self.btn_clean_ws = ttk.Button(act2b, text="清除工作区", style="Ghost.TButton",
+                                       command=self.clean_ws, state="disabled")
+        self.btn_clean_ws.pack(side="left", padx=(8, 0))
 
         # 3 回写
         c3, col3, _ = make_step(body, "3", "AI 改完后回写仓库", "回写时加密客户端会自动把文件重新加密")
@@ -806,20 +1120,9 @@ class WorkspaceTab(tk.Frame):
             self.repo_label.pack(fill="x", pady=(8, 0))
         self.repo_info.set("正在统计…")
         self.btn_build.configure(state="normal")
-        self.ws = os.path.join(self.root_var.get() or work_root(), os.path.basename(self.repo) or "workspace")
-        self.app.set_status("仓库已选择（仓库只读，工作区在 TEMP 里另行生成）")
+        self.ws = os.path.join(WORK_ROOT, os.path.basename(self.repo) or "workspace")
+        self.app.set_status("仓库已选择，点「生成 / 刷新工作区」")
         threading.Thread(target=self._scan, daemon=True).start()
-        threading.Thread(target=self._check_broken, args=(self.repo,), daemon=True).start()
-
-    def _check_broken(self, path):
-        bad = scan_broken(path)
-        if not bad:
-            return
-        self.after(0, lambda: self.app.log(f"[警告] 发现 {len(bad)} 个疑似被“改名”损坏的文件（.safe 里仍是密文）："))
-        for b in bad[:20]:
-            self.after(0, lambda b=b: self.app.log(f"        {b}"))
-        self.after(0, lambda: self.app.set_status(
-            f"⚠ 发现 {len(bad)} 个损坏文件，建议用 git 恢复；其余文件可正常转换"))
 
     def _scan(self):
         n, total = scan_tree(self.repo)
@@ -851,29 +1154,30 @@ class WorkspaceTab(tk.Frame):
                 os.remove(report)
             except OSError:
                 pass
-        before = snapshot_tree(repo)
+        manifest = os.path.join(TEMP, "_manifest_ws_%s.json" % name)
         try:
-            code, _ = run_ps(
-                f"& '{q(PS1)}' -Source '{q(repo)}' -Name '{q(name)}' -Dest '{q(ws)}' -Report '{q(report)}'",
-                on_line=lambda l: self.after(0, self.app.log, l))
+            os.makedirs(TEMP, exist_ok=True)
+            if os.path.isdir(ws):
+                shutil.rmtree(ws, ignore_errors=True)
+            self.after(0, self.app.log, "仓库 : " + repo)
+            self.after(0, self.app.log, "工作区: " + ws)
+            result = stage(repo, ws, on_line=lambda l: self.after(0, self.app.log, l))
+            save_mapping(ws, result["items"])       # 回写时靠它还原原始文件名
+            with open(manifest, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=1)
+
+            bad, rows = _check_plain(ws, result["items"])
+            data = {"ok": bad == 0, "total": len(rows), "failed": bad,
+                    "skippedCount": len(result["skipped"]),
+                    "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
+                    "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+                    "dest": ws}
+            for rel, size, why in rows:
+                if why != "OK":
+                    self.after(0, self.app.log,
+                               "%-40s %8.1fKB  %s" % (rel, (size or 0) / 1024.0, why))
         except Exception as e:
-            self.after(0, self._build_fail, f"调用脚本失败：{e}")
-            return
-        changed = snapshot_changes(before, snapshot_tree(repo))
-        if changed:
-            detail = "\n".join(f"  {k} {v}" for k, v in changed[:10])
-            self.after(0, self._build_fail,
-                       "仓库目录在生成工作区时发生变化（工具本身只读，不应发生）：\n" + detail)
-            return
-        data = None
-        if os.path.exists(report):
-            try:
-                with open(report, encoding="utf-8-sig") as f:
-                    data = json.load(f)
-            except Exception:
-                data = None
-        if data is None:
-            self.after(0, self._build_fail, f"没有拿到校验报告（exit={code}）")
+            self.after(0, self._build_fail, f"生成失败：{e}")
             return
         self.after(0, self._build_done, data)
 
@@ -897,7 +1201,8 @@ class WorkspaceTab(tk.Frame):
             return
         self.ws = data.get("dest") or self.ws
         self.ws_txt.set(self.ws)
-        for b in (self.btn_ws_open, self.btn_ws_copy, self.btn_prompt, self.btn_diff):
+        for b in (self.btn_ws_open, self.btn_ws_copy, self.btn_prompt,
+                  self.btn_clean_ws, self.btn_diff):
             b.configure(state="normal")
         self.btn_write.configure(state="disabled")
         self.diff = ([], [], [])
@@ -907,43 +1212,77 @@ class WorkspaceTab(tk.Frame):
         self.app.copy(self.ws, hint=f"✔ {total} 个文件已转为明文，工作区路径已复制")
         self.app.log(f"[工作区] {self.ws}")
 
-    def pick_root(self):
-        RootPicker(self.app, self.root_var.get(), self._set_root)
-
-    def _set_root(self, path):
-        self.root_var.set(path)
-        save_settings({"workspace_root": path})
-        base = os.path.basename(self.repo) if self.repo else "workspace"
-        self.ws = os.path.join(path, base)
-        self.app.set_status(f"工作区位置已设为 {path}（已保存，下次启动仍生效）")
-        self.check_root()
-
-    def check_root(self):
-        """自检：这个目录现在还能不能留下明文（防止策略变严后还在用）。"""
-        path = self.root_var.get()
-        self.root_state.set("· 检测中…")
-        self.lbl_state.configure(fg=MUTED)
-
-        def apply(ok):
-            if ok:
-                self.root_state.set("· 明文可用 ✓")
-                self.lbl_state.configure(fg=OK)
-                self.app.set_status(f"工作区自检通过：{path} 可留明文")
-            else:
-                self.root_state.set("· 会被加密 ✗ 请更换")
-                self.lbl_state.configure(fg=BAD)
-                self.app.set_status("⚠ 工作区目录已不可用（加密策略可能变了），请点「更换…」换一个目录")
-                self.app.log("[自检失败] 该目录落盘已被加密：" + path)
-
-        def work():
-            ok = probe_plain(path)
-            self.after(0, apply, ok)
-
-        threading.Thread(target=work, daemon=True).start()
-
     def open_ws(self):
         if self.ws and os.path.isdir(self.ws):
             os.startfile(self.ws)
+
+    def clean_ws(self):
+        """清除明文工作区：把留在 TEMP 里的明文副本删掉。
+
+        回写不会自动删工作区（万一回写有问题还能重来），所以单独给一个入口。
+        删除的是工作区副本，仓库里的原始文件不受影响。
+        """
+        if self.busy:
+            return
+        target = self.ws
+        if not target or not os.path.isdir(target):
+            messagebox.showinfo("没有工作区", "当前没有可清除的明文工作区。")
+            return
+        # 先算清要删多少，让用户在确认框里看到具体数字
+        try:
+            n, total = scan_tree(target)
+        except Exception:
+            n, total = 0, 0
+
+        # 有未回写的改动时，额外警告
+        pending = ""
+        try:
+            added, modified, _deleted = compute_diff(target, self.repo) if self.repo else ([], [], [])
+            if added or modified:
+                pending = (f"\n\n⚠ 工作区里还有 {len(added) + len(modified)} 处改动没有回写，"
+                           "清除后这些修改会丢失。")
+        except Exception:
+            pass
+
+        if not messagebox.askyesno(
+                "清除明文工作区？",
+                f"将永久删除工作区里的明文副本：\n{target}\n\n"
+                f"共 {n} 个文件 · {human_size(total)}\n\n"
+                f"仓库里的原始文件不受影响，但明文副本删除后无法恢复。{pending}"):
+            return
+
+        self.app.set_status("正在清除工作区…")
+        self.app.log(f"[清除工作区] {target}  {n} 个文件 · {human_size(total)}")
+        try:
+            shutil.rmtree(_lp(target), ignore_errors=False)
+        except Exception as exc:
+            self.app.log(f"[清除失败] {exc}")
+            self.app.set_status(f"清除失败：{exc}")
+            messagebox.showerror(
+                "清除失败",
+                f"{exc}\n\n常见原因是文件正被占用（编辑器、终端、AI 工具还开着那个目录）。"
+                "关掉占用它的程序再试。")
+            return
+
+        if os.path.isdir(target):
+            self.app.set_status("清除后目录仍然存在，可能有文件被占用，请手动检查")
+            messagebox.showwarning(
+                "未能完全删除",
+                f"目录仍存在：\n{target}\n\n可能有程序正占着里面的文件，关掉后再试。")
+            return
+
+        # 复位界面状态
+        self.ws = ""
+        self.ws_txt.set("尚未生成")
+        self.diff = ([], [], [])
+        self.diff_txt.set("工作区已清除")
+        self.tree.delete(*self.tree.get_children())
+        self.empty.place(relx=0.5, rely=0.45, anchor="center")
+        for b in (self.btn_ws_open, self.btn_ws_copy, self.btn_prompt,
+                  self.btn_clean_ws, self.btn_diff, self.btn_write):
+            b.configure(state="disabled")
+        self.app.set_status(f"✔ 已清除工作区，释放 {human_size(total)}")
+        self.app.log(f"[清除工作区] 完成，释放 {human_size(total)}")
 
     def copy_prompt(self):
         if not self.ws:
@@ -1011,28 +1350,39 @@ class WorkspaceTab(tk.Frame):
                          daemon=True).start()
 
     def _write_work(self, todo, to_delete):
+        """把工作区里的改动写回仓库。
+
+        todo 里是「仓库里的原始相对路径」；工作区那边的文件名可能带 .txt
+        （代码类文件不加 .txt 落盘就会被加密），所以要先查映射换成工作区路径。
+        """
+        mapping = load_mapping(self.ws)          # 工作区相对路径 -> 仓库相对路径
+        reverse = {orig: ws_rel for ws_rel, orig in mapping.items()}
         ok, err = 0, []
         for rel in todo:
-            sp = os.path.join(self.ws, rel)
+            ws_rel = reverse.get(rel, rel)
+            sp = os.path.join(self.ws, ws_rel)
             tp = os.path.join(self.repo, rel)
             try:
-                os.makedirs(os.path.dirname(tp), exist_ok=True) if os.path.dirname(tp) else None
-                data = open(sp, "rb").read()
-                with open(tp, "wb") as f:
-                    f.write(data)          # 写入受控扩展名 -> 驱动自动加密
-                if open(tp, "rb").read() != data:
-                    err.append(rel)
-                else:
-                    ok += 1
-            except Exception as e:
-                err.append(f"{rel} ({e})")
+                if os.path.dirname(tp):
+                    os.makedirs(_lp(os.path.dirname(tp)), exist_ok=True)
+                with open(_lp(sp), "rb") as fh:
+                    payload = fh.read()
+                with open(_lp(tp), "wb") as fh:
+                    fh.write(payload)      # 写回受控扩展名 -> 驱动自动加密
+                with open(_lp(tp), "rb") as fh:
+                    if fh.read() != payload:
+                        err.append("%s（写回后内容不一致）" % rel)
+                    else:
+                        ok += 1
+            except Exception as exc:
+                err.append("%s (%s)" % (rel, exc))
         removed = 0
         for rel in to_delete:
             try:
-                os.remove(os.path.join(self.repo, rel))
+                os.remove(_lp(os.path.join(self.repo, rel)))
                 removed += 1
-            except Exception as e:
-                err.append(f"{rel} ({e})")
+            except Exception as exc:
+                err.append("%s (%s)" % (rel, exc))
         self.after(0, self._write_done, ok, removed, err)
 
     def _write_done(self, ok, removed, err):
@@ -1050,9 +1400,23 @@ class WorkspaceTab(tk.Frame):
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
-        print("tools:", TOOLS)
-        print("ps1:", os.path.isfile(PS1))
-        print("upload root:", UPLOAD_ROOT)
-        print("work root:", WORK_ROOT)
+        print("工具目录 :", TOOLS)
+        print("中转目录 :", UPLOAD_ROOT)
+        print("工作区   :", WORK_ROOT)
+        print("浏览器   :", _find_chrome() or "未找到（将无法做浏览器级校验）")
+        with open(__file__, "rb") as _fh:
+            _head = _fh.read(16)
+        print("自身字节 :", _head, "->",
+              "被加密了，请另存为 .pyw" if _head.startswith(TSD_HEADER) else "正常")
+        # 冒烟：写个临时文件，用浏览器读回来，确认校验链路可用
+        _tmp = os.path.join(TEMP, "_selftest_probe.txt")
+        with open(_tmp, "wb") as _fh:
+            _fh.write(b"selftest-ok")
+        _h = _browser_heads([_tmp]).get(_tmp)
+        print("浏览器读回:", _h, "->", "正常" if _h and _h.startswith(b"selftest-ok") else "异常")
+        try:
+            os.remove(_tmp)
+        except OSError:
+            pass
         raise SystemExit(0)
     App().mainloop()

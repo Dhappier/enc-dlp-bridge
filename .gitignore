@@ -1,7 +1,25 @@
+# Python 缓存
 __pycache__/
 *.pyc
+*.pyo
+
+# 工具运行时产生
 settings.json
 *.safe
 *.bin
 上传中转/
 明文工作区/
+_upload_report.json
+_ws_report.json
+_manifest_*.json
+
+# 系统与编辑器
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# 临时文件
+*.tmp
+~$*
