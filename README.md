@@ -173,8 +173,12 @@ python 读源文件（白名单 → 明文）
     （Release 自带 `python\pythonw.exe`）重新启动工具；
   - 命令行 `--convert` 同样自愈（子进程带 `--delegated`，不会死循环）；
   - 仍然读不出时明确提示「这台电脑的加密客户端连 python.exe 也没放行」，并指向「环境诊断」。
-- Release 包自带便携 Python 3.14：标准库打成 `python314.zip`（不受控扩展名，解压后仍是明文），
-  `python314._pth` 钉死 `sys.path`，不读 `PYTHONPATH`、不吃 `site-packages`；没装 Python 的电脑也能直接跑。
+- Release 包自带便携 Python 3.14：标准库以**编译好的 `python\Lib\*.pyc`** 随包分发（包内**不含任何 `.py`
+  源码**，也没有嵌套的 `python314.zip`），`python314._pth` 钉死 `sys.path`，不读 `PYTHONPATH`、不吃
+  `site-packages`；没装 Python 的电脑也能直接跑。
+- 为什么标准库不打成 zip：受控电脑上的归档检查程序会把压缩包「解压再重打包」，`.py` 写盘即被加密，而压缩包
+  内部的密文 DLP 解不开，zipimport 读不了标准库，自带 Python 直接起不来。`.pyc` 不受控、`Lib` 目录松散存放
+  也不会被二次加密 —— 实测「解压 → 重打包 → 再解压」之后包仍可正常运行。
 
 **新增**
 
