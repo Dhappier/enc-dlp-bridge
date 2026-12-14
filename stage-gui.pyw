@@ -44,21 +44,52 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
+# tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
+# --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
+# tcl/tk 可能缺失或被安全软件破坏，那种机器上只剩命令行这一条路。
+_TK_OK = True
+_TK_ERR = ""
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-except Exception as _exc:       # 精简版 Python 常常没带 tcl/tk，双击后不能静默退出
-    _msg = ("启动失败：无法加载图形界面（tkinter）。\n\n"
+except Exception as _exc:       # 精简版 Python 常常没带 tcl/tk
+    _TK_OK = False
+    _TK_ERR = repr(_exc)
+
+    class _StubMeta(type):
+        """tkinter 缺失时的替身：任何属性都返回一个可继承的占位类。
+
+        模块里有 class App(tk.Tk) / class UploadTab(..., tk.Frame)，导入阶段必须
+        能拿到「类」；真正实例化时再抛出带原文的异常。命令行路径完全不碰 tk，
+        行为不受影响。
+        """
+
+        def __getattr__(cls, item):
+            return _StubMeta("tk_" + item, (_Stub,), {})
+
+    class _Stub(metaclass=_StubMeta):
+        def __init__(self, *a, **k):
+            raise RuntimeError("无法加载图形界面（tkinter）：" + _TK_ERR)
+
+    class _StubModule:
+        def __getattr__(self, item):
+            return _StubMeta("tk_" + item, (_Stub,), {})
+
+    tk = _StubModule()
+    filedialog = messagebox = ttk = _StubModule()
+
+
+def _tk_missing_msg():
+    """tkinter 不可用时给人看的说明（图形界面起不来，但命令行仍可用）。"""
+    return ("启动失败：无法加载图形界面（tkinter）。\n\n"
             "请安装官方 Python 3.8+（安装时勾选 tcl/tk 与 Add python.exe to PATH），"
             "或换一台装了完整 Python 的电脑。\n\n"
-            "系统返回：" + repr(_exc))
-    try:
-        ctypes.windll.user32.MessageBoxW(None, _msg, "明文中转工具 · 启动失败", 0x10)
-    except Exception:
-        sys.stderr.write(_msg + "\n")
-    raise SystemExit(1)
+            "命令行仍然可用（不需要图形界面）：\n"
+            "    python\\python.exe stage-gui.pyw --convert <源目录> <目标目录>\n"
+            "或直接运行包里的「明文转换(命令行).cmd」。\n\n"
+            "系统返回：" + _TK_ERR)
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 TEMP = os.environ.get("TEMP", tempfile.gettempdir())
@@ -273,12 +304,15 @@ def _helper_name(base, env=None):
 def env_text(env=None):
     """把探测结果写成一行日志。"""
     env = env or ENV
+    readers = env.get("readers") or []
+    tail = "（裁判：%s）" % "、".join(readers) if readers else ""
     if env.get("fallback"):
-        return "加密环境：未探测（没有 Chrome/Edge），按内置受控清单处理"
+        return ("加密环境：未探测（没有 Chrome/Edge，自带 exe 与 PowerShell 也读不了文件），"
+                "按内置受控清单处理" + tail)
     controlled = env.get("controlled") or []
-    return ("加密环境：受控扩展名 %d 个（%s），安全后缀 %s"
+    return ("加密环境：受控扩展名 %d 个（%s），安全后缀 %s%s"
             % (len(controlled), "、".join(controlled) or "无",
-               env.get("safe_suffix") or "无（这台机器没有安全后缀可用）"))
+               env.get("safe_suffix") or "无（这台机器没有安全后缀可用）", tail))
 
 
 def probe_env(on_line=None, force=False):
@@ -319,14 +353,14 @@ def probe_env(on_line=None, force=False):
                 paths[ext] = p
             except OSError:
                 continue
-        heads = _browser_heads(list(paths.values()), wait_seconds=60)
+        heads = _truth_heads(list(paths.values()), wait_seconds=60)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
     if not heads:
         env = {"time": time.time(), "machine": machine, "controlled": None,
                "safe_suffix": ".txt", "browser": False, "fallback": True,
-               "unreadable": []}
+               "unreadable": [], "readers": []}
         _ENV_MEMO = env
         if on_line:
             on_line(env_text(env))
@@ -346,7 +380,8 @@ def probe_env(on_line=None, force=False):
             break
     env = {"time": time.time(), "machine": machine,
            "controlled": sorted(controlled), "unreadable": sorted(unreadable),
-           "safe_suffix": safe, "browser": True, "fallback": False}
+           "safe_suffix": safe, "browser": True, "fallback": False,
+           "readers": list(_LAST_READERS)}
     try:
         with open(ENV_CACHE, "w", encoding="utf-8") as fh:
             json.dump(env, fh, ensure_ascii=False, indent=1)
@@ -559,6 +594,235 @@ def search_head(blob):
     return m.group(1).decode("ascii", "replace") if m else None
 
 
+# ---------------- 非白名单读者（裁判） ----------------
+# 驱动只给白名单进程（python 等）透明解密，所以「python 读到明文」不代表磁盘上
+# 是明文。浏览器是首选裁判；但浏览器可能没装、被加白、读不了 file://，
+# 所以再备两个同样不在白名单里的读者：自带 exe 与 PowerShell。
+# 合并规则：只要有任何一个读者看到密文，就按密文处理（宁可多改名，不可放密文上传）。
+
+_UNSET = object()
+_LAST_READERS = []
+
+
+def _is_cipher(head):
+    return head is not None and head.startswith(TSD_HEADER)
+
+
+def _usable(part):
+    """一个读者「一个文件都没读出来」时不能当裁判。
+
+    PowerShell 被锁、exe 被拦、浏览器没起来，都会让所有文件都变成 None；
+    照单全收就会把整批文件误判成密文并触发无意义的自愈。
+    """
+    return bool(part) and any(h is not None for h in part.values())
+
+
+def _merge_heads(parts):
+    """合并多个读者的结果，parts 按可信度从高到低排列（浏览器 → 自带 exe → PowerShell）。
+
+    规则：
+      * 任何一个读者看到密文头 → 判密文。宁可多改名，不可放密文上传。
+      * 都没看到密文 → 采用「优先级最高、且真的读到了字节」的那个读者的结果；
+        读不到（None）不代表密文，不能因此把别人已经读通的明文判成坏文件。
+      * 谁都没读到 → None，按读不到处理。
+    """
+    out = {}
+    for part in parts:
+        for path, head in (part or {}).items():
+            prev = out.get(path, _UNSET)
+            if prev is _UNSET:
+                out[path] = head
+            elif _is_cipher(prev):
+                continue                      # 已经是密文，不再改
+            elif _is_cipher(head):
+                out[path] = head              # 密文优先
+            elif prev is None:
+                out[path] = head              # 之前没人读到，现在有人读到了
+            # 否则保留优先级更高的读者的结果
+    return out
+
+
+def _self_exe():
+    """本工具的 exe（不在白名单里，可以当裁判）。找不到返回 None。"""
+    if getattr(sys, "frozen", False):
+        p = os.path.abspath(sys.executable)
+        return p if os.path.isfile(p) else None
+    try:
+        with open(os.path.join(TOOLS, "exe.txt"), encoding="utf-8") as fh:
+            p = fh.read().strip()
+        if p and os.path.isfile(p):
+            return p
+    except OSError:
+        pass
+    bases = [TOOLS, os.path.dirname(TOOLS),
+             os.path.dirname(os.path.abspath(sys.executable)),
+             os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))]
+    for base in bases:
+        p = os.path.join(base, "明文中转工具.exe")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _read_head_file(path, wanted):
+    """读 --head / PowerShell 写出的「路径<TAB>hex 或 ERR」清单。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return {}
+    result = {}
+    for line in lines:
+        if "\t" not in line:
+            continue
+        p, _, hx = line.partition("\t")
+        if p not in wanted:
+            continue
+        hx = hx.strip()
+        if hx == "ERR" or not hx:
+            result[p] = None
+            continue
+        try:
+            result[p] = bytes.fromhex(hx)
+        except ValueError:
+            result[p] = None
+    return result
+
+
+_EXE_HEADS_OK = None
+
+
+def _exe_heads(paths, _probe=False):
+    """用自带 exe 读文件头。exe 不在白名单里，看到的就是磁盘真相。
+
+    先做一次能力探测：老版本 exe 不认识 --head，会直接开图形界面，
+    所以必须确认它「听得懂 --head」才敢用（探测失败就记下来，不再重试）。
+    """
+    global _EXE_HEADS_OK
+    exe = _self_exe()
+    if not exe or not paths or _EXE_HEADS_OK is False:
+        return {}
+    work = tempfile.mkdtemp(prefix="encdlp-head-")
+    lst = os.path.join(work, "list.txt")
+    out = os.path.join(work, "heads.out")       # 故意不带扩展名，避免被驱动盯上
+    try:
+        with open(lst, "w", encoding="utf-8-sig", newline="\n") as fh:
+            for p in paths:
+                fh.write(p.replace("\n", " ") + "\n")
+        subprocess.run([exe, "--head", lst, out],
+                       timeout=15 if _probe else max(180, len(paths) // 20),
+                       creationflags=CREATE_NO_WINDOW)
+        got = _read_head_file(out, set(paths))
+        if _probe:
+            # 探测：清单里那个不存在的路径必须被回报成 ERR，才说明它真跑了 --head
+            ok = bool(got) and all(v is None for v in got.values())
+            _EXE_HEADS_OK = ok
+            return got if ok else {}
+        return got
+    except Exception:
+        if _probe:
+            _EXE_HEADS_OK = False
+        return {}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _ps_heads(paths):
+    """exe 也起不来时，用 PowerShell 读文件头（它同样不在白名单里）。"""
+    if os.name != "nt" or not paths:
+        return {}
+    work = tempfile.mkdtemp(prefix="encdlp-head-")
+    lst = os.path.join(work, "list.txt")
+    out = os.path.join(work, "heads.out")
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$out=New-Object System.Collections.ArrayList;"
+        "foreach($f in [IO.File]::ReadAllLines($env:ENCDLP_LIST)){"
+        "$h='ERR';"
+        "try{"
+        "$p=$f; if($f -match '^[A-Za-z]:\\\\'){ $p='\\\\?\\'+$f };"
+        "$fs=[IO.File]::OpenRead($p);"
+        "try{ $buf=New-Object byte[] 16; $n=$fs.Read($buf,0,16) } finally { $fs.Close() };"
+        "if($n -gt 0){ $h=(($buf[0..($n-1)]) | ForEach-Object { $_.ToString('x2') }) -join '' }"
+        "else { $h='' }"
+        "} catch { $h='ERR' };"
+        "[void]$out.Add($f + \"`t\" + $h)"
+        "};"
+        "[IO.File]::WriteAllLines($env:ENCDLP_OUT, $out)"
+    )
+    try:
+        with open(lst, "w", encoding="utf-8-sig", newline="\n") as fh:
+            for p in paths:
+                fh.write(p.replace("\n", " ") + "\n")
+        cands = [shutil.which("powershell.exe"), shutil.which("pwsh.exe"),
+                 r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"]
+        for exe in cands:
+            if not exe or not os.path.isfile(exe):
+                continue
+            try:
+                subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
+                               timeout=max(180, len(paths) // 20),
+                               creationflags=CREATE_NO_WINDOW,
+                               env=dict(os.environ, ENCDLP_LIST=lst, ENCDLP_OUT=out))
+            except Exception:
+                continue
+            got = _read_head_file(out, set(paths))
+            if got:
+                return got
+        return {}
+    except Exception:
+        return {}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _foreign_heads(paths, with_names=False):
+    """浏览器之外的裁判：自带 exe、PowerShell。一个能用就够。"""
+    paths = list(paths)
+    parts, names = [], []
+    if _EXE_HEADS_OK is None and paths:
+        # 能力探测用一个必定读不到的路径：老 exe 会开界面，15 秒后被杀掉
+        ghost = os.path.join(TEMP, "encdlp-head-probe-does-not-exist")
+        try:
+            _exe_heads([ghost], _probe=True)
+        except Exception:
+            pass
+    for fn, nm in ((_exe_heads, "自带exe"), (_ps_heads, "PowerShell")):
+        try:
+            part = fn(paths)
+        except Exception:
+            part = {}
+        if _usable(part):
+            parts.append(part)
+            names.append(nm)
+            break
+    merged = _merge_heads(parts)
+    return (merged, names) if with_names else merged
+
+
+def _truth_heads(paths, wait_seconds=25):
+    """所有「非白名单读者」的合并结果（浏览器 + 自带 exe + PowerShell）。"""
+    global _LAST_READERS
+    paths = list(paths)
+    if not paths:
+        _LAST_READERS = []
+        return {}
+    parts, names = [], []
+    try:
+        b = _browser_heads(paths, wait_seconds=wait_seconds)
+    except Exception:
+        b = {}
+    if _usable(b):
+        parts.append(b)
+        names.append("浏览器")
+    f, fnames = _foreign_heads(paths, with_names=True)
+    if f:
+        parts.append(f)
+        names.extend(fnames)
+    _LAST_READERS = names
+    return _merge_heads(parts)
+
+
 def _browser_verify(dest, items):
     """用浏览器视角校验每个上传副本是不是明文。
 
@@ -566,7 +830,7 @@ def _browser_verify(dest, items):
     """
     if not items:
         return [], False
-    heads = _browser_heads([it["final"] for it in items])
+    heads = _truth_heads([it["final"] for it in items])
     if not heads:
         return [], False
     bad = []
@@ -822,31 +1086,47 @@ def verify_and_rescue(dest, items, env=None, on_line=None, on_progress=None):
     而平台上传时任何一份密文都会让整个包不可用。工作区模式以前完全没有这一步，
     所以会静默产出密文（v1.2.1 的严重 bug）。
 
-    返回 {"blocked": [...], "unverified": [...], "checked": bool, "rescued": n}。
+    返回 {"blocked": [...], "unverified": [...], "checked": bool, "rescued": n,
+          "readers": [...]}（readers = 这一步真正读到字节的裁判）。
     blocked = 自愈后浏览器仍读不到明文；unverified = 浏览器整批没跑成、没法判定。
     """
     if not items:
-        return {"blocked": [], "unverified": [], "checked": False, "rescued": 0}
+        return {"blocked": [], "unverified": [], "checked": False, "rescued": 0,
+                "readers": []}
     env = env or ENV
     finals = [it["final"] for it in items]
     heads, failed = _browser_heads_batched(finals, on_progress=on_progress)
+    fheads, fnames = _foreign_heads(finals, with_names=True)
+    readers = (["浏览器"] if heads else []) + list(fnames)
+    if fheads:
+        heads = _merge_heads([heads, fheads])
+        if failed:
+            # 只有「非白名单读者」也读到了字节，才算替浏览器补上了校验
+            failed = [p for p in failed if fheads.get(p) is None]
+            if on_progress:
+                on_progress(len(finals), len(finals))
     if not heads and failed:
-        return {"blocked": [], "unverified": sorted(failed), "checked": False, "rescued": 0}
+        return {"blocked": [], "unverified": sorted(failed), "checked": False, "rescued": 0,
+                "readers": readers}
 
     unverified = set(failed)
     bad = [it for it in items
            if it["final"] not in unverified and _head_bad(it, heads.get(it["final"]))]
     if not bad:
-        return {"blocked": [], "unverified": sorted(unverified), "checked": True, "rescued": 0}
+        return {"blocked": [], "unverified": sorted(unverified), "checked": True, "rescued": 0,
+                "readers": readers}
 
     if on_line:
-        on_line("浏览器判定 %d 个副本不是明文，开始自愈（从源文件重新生成并换名）" % len(bad))
+        on_line("裁判判定 %d 个副本不是明文，开始自愈（从源文件重新生成并换名）" % len(bad))
     retried = []
     for it in bad:
         if _rescue_one(it, env, on_line):
             retried.append(it)
     if retried:
-        h2 = _browser_heads([it["final"] for it in retried], wait_seconds=90)
+        h2 = _truth_heads([it["final"] for it in retried], wait_seconds=90)
+        for nm in _LAST_READERS:
+            if nm not in readers:
+                readers.append(nm)
         for it in retried:
             heads[it["final"]] = h2.get(it["final"])
 
@@ -855,7 +1135,7 @@ def verify_and_rescue(dest, items, env=None, on_line=None, on_progress=None):
         if _head_bad(it, heads.get(it["final"])):
             blocked.append(os.path.relpath(it["final"], dest))
     return {"blocked": sorted(set(blocked)), "unverified": sorted(unverified),
-            "checked": True, "rescued": len(retried)}
+            "checked": True, "rescued": len(retried), "readers": readers}
 
 
 # ---------------- 通用 ----------------
@@ -1090,7 +1370,9 @@ def write_report(dest, data, env=None):
         "",
         "【本机加密环境】",
         "  " + env_text(env),
-        "  浏览器级校验：%s" % ("已执行" if data.get("browserChecked") else "未执行"),
+        "  明文复核：%s（裁判：%s）"
+        % ("已执行" if data.get("browserChecked") else "未执行",
+           "、".join(data.get("readers") or []) or "-"),
         "",
         "【结果】",
         "  成功转明文：%d" % data.get("okCount", 0),
@@ -1264,7 +1546,7 @@ class App(tk.Tk):
             except OSError as exc:
                 py = None
                 lines.append("读取失败：%s" % exc)
-            bh = _browser_heads([f], wait_seconds=60).get(f)
+            bh = _truth_heads([f], wait_seconds=60).get(f)
             lines.append("文件：%s" % f)
             lines.append("本程序读到：%s（%s）" % (_cli_tag(py), py.hex() if py else "-"))
             lines.append("浏览器读到：%s（%s）" % (_cli_tag(bh), bh.hex() if bh else "-"))
@@ -1538,12 +1820,12 @@ class UploadTab(ProgMixin, tk.Frame):
             if not result["items"] and not result["skipped"]:
                 raise RuntimeError("这个目录里没有可转换的文件（依赖/缓存目录会被跳过）")
 
-            # 浏览器视角全量校验 + 自愈。分批跑，避免「看起来校验过其实超时」。
+            # 非白名单进程视角全量校验 + 自愈。分批跑，避免「看起来校验过其实超时」。
             vres = verify_and_rescue(dest, result["items"], env=env, on_line=log,
-                                     on_progress=self.prog_cb("浏览器校验"))
+                                     on_progress=self.prog_cb("明文复核"))
             if not vres["checked"]:
                 self.after(0, self.app.log,
-                           "提示：浏览器级复核没能执行（没有 Chrome/Edge 或整批超时），"
+                           "提示：明文复核没能执行（没有可用的裁判进程或整批超时），"
                            "本次结果不能算「已确认明文」。")
             bad, rows = _check_plain(dest, result["items"], env)
 
@@ -1666,20 +1948,20 @@ class UploadTab(ProgMixin, tk.Frame):
                              % (skipped, _preview([x.get("file", "") for x in
                                                   (data.get("skipped") or [])])))
             if failed:
-                parts.append("有 %d 个文件没通过校验（浏览器读到的不是明文）：\n%s"
+                parts.append("有 %d 个文件没通过校验（裁判读到的不是明文）：\n%s"
                              % (failed, _preview(blocked)))
             if unverified:
-                parts.append("有 %d 个文件没能用浏览器校验（浏览器不可用或整批超时）。"
+                parts.append("有 %d 个文件没能通过明文复核（裁判不可用或整批超时）。"
                              % len(unverified))
             if not data.get("browserChecked"):
-                parts.append("本次没有做浏览器级复核，不能确认这些副本对上传平台是明文。")
+                parts.append("本次没有做明文复核，不能确认这些副本对上传平台是明文。")
             messagebox.showerror("转换未全部通过",
                                  "\n\n".join(parts) + tail)
         else:
             self.badge3.configure(bg=OK)
             for b in (self.btn_copy, self.btn_open, self.btn_clean):
                 b.configure(state="normal")
-            self.app.copy(dest, hint=f"✔ {total} 个文件已转明文并逐个通过浏览器校验")
+            self.app.copy(dest, hint=f"✔ {total} 个文件已转明文并逐个通过明文复核")
 
     def open_dest(self):
         p = self.path_txt.get()
@@ -1877,13 +2159,13 @@ class WorkspaceTab(tk.Frame):
                            on_progress=self.prog_cb("转换"))
             _report_skipped_dirs(self, result)
 
-            # v1.2.1 的严重 bug：工作区模式以前完全没有浏览器校验，
+            # v1.2.1 的严重 bug：工作区模式以前完全没有明文复核，
             # 加密的副本会静默交给 AI，AI 读到的全是乱码。
             vres = verify_and_rescue(ws, result["items"], env=env, on_line=log,
-                                     on_progress=self.prog_cb("浏览器校验"))
+                                     on_progress=self.prog_cb("明文复核"))
             if not vres["checked"]:
                 self.after(0, self.app.log,
-                           "提示：浏览器级复核没能执行（没有 Chrome/Edge 或整批超时），"
+                           "提示：明文复核没能执行（没有可用的裁判进程或整批超时），"
                            "本次结果不能算「已确认明文」。")
             # 自愈可能改了副本名，映射必须在校验之后写
             save_mapping(ws, result["items"], env)   # 回写时靠它还原原始文件名
@@ -1958,12 +2240,12 @@ class WorkspaceTab(tk.Frame):
                 parts.append("有 %d 个文件被跳过（多半是源文件在本机解不开）：\n%s"
                              % (len(skipped), _preview([x.get("file", "") for x in skipped])))
             if blocked:
-                parts.append("有 %d 个文件浏览器读到的不是明文：\n%s"
+                parts.append("有 %d 个文件裁判读到的不是明文：\n%s"
                              % (len(blocked), _preview(blocked)))
             if unverified:
-                parts.append("有 %d 个文件没能用浏览器校验。" % len(unverified))
+                parts.append("有 %d 个文件没能通过明文复核。" % len(unverified))
             if not data.get("browserChecked"):
-                parts.append("本次没有做浏览器级复核，不能确认工作区里的文件是明文。")
+                parts.append("本次没有做明文复核，不能确认工作区里的文件是明文。")
             self.app.set_status("✘ 工作区未通过校验，先别交给 AI")
             messagebox.showerror(
                 "生成未全部通过",
@@ -2268,8 +2550,11 @@ def bundled_python():
     return None
 
 
-def _python_candidates():
-    """按优先级列出能跑本脚本的 Python（都要求带 tkinter）。"""
+def _python_candidates(require_tk=True):
+    """按优先级列出能跑本脚本的 Python。
+
+    require_tk=False 给命令行委派用：tkinter 坏掉的机器上仍然能跑 --convert。
+    """
     import glob
     cands = []
     me = os.path.realpath(sys.executable) if getattr(sys, "frozen", False) else ""
@@ -2300,7 +2585,7 @@ def _python_candidates():
     ok = []
     for c in cands:
         try:
-            out = subprocess.run([c, "-c", "import tkinter"],
+            out = subprocess.run([c, "-c", "import tkinter" if require_tk else "pass"],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  creationflags=CREATE_NO_WINDOW, timeout=30)
             if out.returncode == 0:
@@ -2362,7 +2647,7 @@ def _self_source():
         return None
 
 
-def _delegate_plan(paths=None, child_args=None):
+def _delegate_plan(paths=None, child_args=None, require_tk=True):
     """挑一个「真能解密」的 Python 并写出脚本副本，返回 (ok, 说明, 命令行)。
 
     为什么需要实测：加密客户端的白名单是按进程算的，机器上可能同时存在
@@ -2373,7 +2658,7 @@ def _delegate_plan(paths=None, child_args=None):
                        "说明这台电脑的加密客户端连 python.exe 也没放行。\n"
                        "请点右上角「环境诊断」，把生成的报告发给 IT，"
                        "让 IT 把这个工具加进白名单。"), None
-    cands = _python_candidates()
+    cands = _python_candidates(require_tk=require_tk)
     if not cands:
         return False, ("没有找到可用的 Python（pythonw.exe / python.exe）。\n"
                        "Release 包自带 python\\pythonw.exe —— 请确认整个压缩包都解压了，"
@@ -2410,6 +2695,13 @@ def _delegate_plan(paths=None, child_args=None):
         with open(out, "rb") as fh:
             if fh.read(len(TSD_HEADER)) == TSD_HEADER:
                 return False, "写出的脚本副本被加密了（这个后缀在这台机器上也受控）。", None
+        if getattr(sys, "frozen", False):
+            # 记下原 exe 的位置：被拉起来的 Python 副本靠它继续当「非白名单读者」
+            try:
+                with open(os.path.join(out_dir, "exe.txt"), "w", encoding="utf-8") as fh:
+                    fh.write(os.path.abspath(sys.executable))
+            except OSError:
+                pass
     except OSError as exc:
         return False, "写出脚本副本失败：%s" % exc, None
     if child_args:
@@ -2464,6 +2756,7 @@ def run_pipeline(src, dest, src_file=None, on_line=None, on_progress=None, env=N
             "bad": bad,
             "okCount": len(rows) - bad,
             "browserChecked": vres["checked"],
+            "readers": list(vres.get("readers") or []),
             "rescued": vres["rescued"],
             "skippedCount": len(result["skipped"]),
             "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0, "ok": w == "OK", "why": w}
@@ -2507,7 +2800,7 @@ def _cli_convert(src, dst):
                          "连 python.exe 也没放行。请点右上角「环境诊断」，把报告发给 IT。")
             _cli_dump(lines, "明文中转工具-转换", env)
             return 3
-        ok, note, cmd = _delegate_plan(e.paths, ["--convert", src, dst])
+        ok, note, cmd = _delegate_plan(e.paths, ["--convert", src, dst], require_tk=False)
         lines.append(note)
         if not ok:
             _cli_dump(lines, "明文中转工具-转换", env)
@@ -2535,7 +2828,9 @@ def _cli_convert(src, dst):
     lines.append("完成：%d 个明文，%d 个跳过，%d 个失败，%d 个未校验"
                  % (data["okCount"], data["skippedCount"], data["failed"],
                     len(data["unverified"])))
-    lines.append("浏览器校验：%s" % ("已执行" if data["browserChecked"] else "未执行"))
+    lines.append("明文复核：%s（裁判：%s）"
+                 % ("已执行" if data["browserChecked"] else "未执行",
+                    "、".join(data.get("readers") or _LAST_READERS or []) or "-"))
     lines.append("报告：%s" % (data.get("report") or "-"))
     lines.append("结论：%s" % ("全部明文，可以用" if data["ok"] else "未全部通过，别上传"))
     _cli_dump(lines, "明文中转工具-转换", env)
@@ -2547,7 +2842,7 @@ def _cli_delegate(targets):
     lines = ["明文中转工具 v%s 改用 Python" % VERSION,
              "frozen：%s" % bool(getattr(sys, "frozen", False)),
              "候选 Python：%s" % ("、".join(_python_candidates()) or "无")]
-    ok, note, cmd = _delegate_plan(targets, ["--selftest"])
+    ok, note, cmd = _delegate_plan(targets, ["--selftest"], require_tk=False)
     lines.append(note)
     if ok:
         lines.append("命令：%s" % " ".join(cmd))
@@ -2598,6 +2893,36 @@ def _cli_dump(lines, base="明文中转工具-诊断", env=None):
     return path
 
 
+def _cli_head(lst, out):
+    """--head <清单文件> <输出文件>：给别的进程当「非白名单读者」用。
+
+    清单每行一个路径；输出每行「路径<TAB>前 16 字节 hex 或 ERR」。
+    输出文件故意不带扩展名，避免被加密驱动盯上。
+    """
+    try:
+        with open(lst, "r", encoding="utf-8-sig", errors="replace") as fh:
+            paths = [ln.strip("\r\n") for ln in fh if ln.strip()]
+    except OSError as exc:
+        print("head: cannot read list: %s" % exc)
+        return 2
+    lines = []
+    for p in paths:
+        hx = "ERR"
+        try:
+            with open(_lp(p), "rb") as fh:
+                hx = fh.read(16).hex()
+        except Exception:
+            hx = "ERR"
+        lines.append("%s\t%s" % (p, hx))
+    try:
+        with open(out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError as exc:
+        print("head: cannot write out: %s" % exc)
+        return 2
+    return 0
+
+
 def _cli_probe(targets):
     """--probe <文件或目录…>：打印 python 视角与浏览器视角的文件头（纯 ASCII 标签）。"""
     files = []
@@ -2609,8 +2934,8 @@ def _cli_probe(targets):
     if not files:
         print("no files")
         return 1
-    heads = _browser_heads(files, wait_seconds=60)
-    lines = ["browser: %s" % ("ok" if heads else "unavailable")]
+    heads = _truth_heads(files, wait_seconds=60)
+    lines = ["readers: %s" % ("、".join(_LAST_READERS) or "none")]
     for p in files:
         try:
             with open(_lp(p), "rb") as fh:
@@ -2621,7 +2946,7 @@ def _cli_probe(targets):
         lines.append("FILE %s" % p)
         lines.append("  PY      %s  %s" % (py.hex() if py else "-", _cli_tag(py)))
         bh = heads.get(p)
-        lines.append("  BROWSER %s  %s" % (bh.hex() if bh else "-", _cli_tag(bh)))
+        lines.append("  TRUTH   %s  %s" % (bh.hex() if bh else "-", _cli_tag(bh)))
     _cli_dump(lines, "明文中转工具-probe", probe_env())
     return 0
 
@@ -2643,6 +2968,13 @@ def _cli_diag():
 
 
 if __name__ == "__main__":
+    if "--head" in sys.argv:
+        _i = sys.argv.index("--head")
+        _a = sys.argv[_i + 1:_i + 3]
+        if len(_a) < 2:
+            print("usage: --head <清单文件> <输出文件>")
+            raise SystemExit(2)
+        raise SystemExit(_cli_head(_a[0], _a[1]))
     if "--convert" in sys.argv:
         _i = sys.argv.index("--convert")
         _a = sys.argv[_i + 1:_i + 3]
@@ -2661,22 +2993,30 @@ if __name__ == "__main__":
         print("工具目录 :", TOOLS)
         print("中转目录 :", UPLOAD_ROOT)
         print("工作区   :", WORK_ROOT)
-        print("浏览器   :", _find_chrome() or "未找到（将无法做浏览器级校验）")
-        with open(__file__, "rb") as _fh:
-            _head = _fh.read(16)
-        print("自身字节 :", _head, "->",
-              "被加密了，请另存为 .pyw" if _head.startswith(TSD_HEADER) else "正常")
-        # 冒烟：写个临时文件，用浏览器读回来，确认校验链路可用
-        _tmp = os.path.join(TEMP, "_selftest_probe.txt")
+        print("浏览器   :", _find_chrome() or "未找到（将改用自带 exe / PowerShell 当裁判）")
+        try:
+            with open(__file__, "rb") as _fh:
+                _head = _fh.read(16)
+            print("自身字节 :", _head, "->",
+                  "被加密了，请另存为 .pyw" if _head.startswith(TSD_HEADER) else "正常")
+        except (OSError, NameError):
+            print("自身字节 : （冻结版 exe，跳过）")
+        # 冒烟：写个临时文件，让所有裁判读回来，确认校验链路可用
+        _tmp = os.path.join(TEMP, "_selftest_probe.bin")
         with open(_tmp, "wb") as _fh:
             _fh.write(b"selftest-ok")
-        _h = _browser_heads([_tmp]).get(_tmp)
-        print("浏览器读回:", _h, "->", "正常" if _h and _h.startswith(b"selftest-ok") else "异常")
+        _h = _truth_heads([_tmp]).get(_tmp)
+        print("裁判可用 :", "、".join(_LAST_READERS) or "无（无法校验明文！）")
+        print("裁判读回 :", _h, "->",
+              "正常" if _h and _h.startswith(b"selftest-ok") else "异常")
         try:
             os.remove(_tmp)
         except OSError:
             pass
         raise SystemExit(0)
+    if not _TK_OK:
+        _show_fatal(_tk_missing_msg())
+        raise SystemExit(1)
     try:
         App().mainloop()
     except SystemExit:

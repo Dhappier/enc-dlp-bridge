@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  enc-dlp-bridge launcher v1.3.1
+rem  enc-dlp-bridge launcher v1.3.2
 rem  ASCII only on purpose: console code pages differ between
 rem  machines, and non-ASCII text would turn into garbage and hide
 rem  the real error message.
@@ -12,6 +12,8 @@ rem       interpreter allowed to read the encrypted sources.
 rem    2. *.exe in this folder - the standalone build.
 rem    3. a system Python 3 (pyw / pythonw / py / python).
 rem
+rem  Console flags (output stays visible): --console --selftest
+rem    --convert --delegate --probe --diag --head
 rem  Diagnostics:  <this file> --selftest
 rem ---------------------------------------------------------------
 setlocal
@@ -35,9 +37,10 @@ if exist "python\python.exe" set "PYC=%~dp0python\python.exe"
 if defined PYC (
   "%PYC%" -c "import tkinter" >nul 2>&1
   if errorlevel 1 (
-    echo [WARN] bundled python\python.exe cannot import tkinter - falling back.
+    echo [WARN] bundled python cannot import tkinter - the GUI will not start.
+    echo        Console mode still works: run the .cmd converter or --convert.
+    rem  Only the GUI interpreter is dropped; PYC is kept for console mode.
     set "PYW="
-    set "PYC="
   )
 )
 
@@ -51,7 +54,7 @@ if not defined PYW if not defined SYSPYW for /f "delims=" %%P in ('where pythonw
 if not defined PYC for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined SYSPYC set "SYSPYC=%%P"
 if not defined PYC if not defined SYSPYC for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined SYSPYC set "SYSPYC=%%P"
 
->>"%TEMP%\enc-dlp-bridge-launcher.log" echo [%DATE% %TIME%] pyw="%PYW%" exe="%EXE%" syspyw="%SYSPYW%" args="%*"
+>>"%TEMP%\enc-dlp-bridge-launcher.log" echo [%DATE% %TIME%] pyw="%PYW%" pyc="%PYC%" exe="%EXE%" syspyw="%SYSPYW%" args="%*"
 
 if /i "%~1"=="--console" goto :console
 if /i "%~1"=="--selftest" goto :console
@@ -59,6 +62,7 @@ if /i "%~1"=="--convert" goto :console
 if /i "%~1"=="--delegate" goto :console
 if /i "%~1"=="--probe" goto :console
 if /i "%~1"=="--diag" goto :console
+if /i "%~1"=="--head" goto :console
 
 if defined PYW (
   start "" "%PYW%" "stage-gui.pyw" %*
