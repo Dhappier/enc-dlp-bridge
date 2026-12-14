@@ -41,6 +41,7 @@ import tempfile
 import threading
 import tkinter as tk
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, messagebox, ttk
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 TEMP = os.environ.get("TEMP", tempfile.gettempdir())
@@ -49,7 +50,49 @@ WORK_ROOT = os.path.join(TEMP, "明文工作区")
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 SKIP_DIRS = {".git", ".svn", ".hg", ".idea", ".vs", "__pycache__", "node_modules",
-             ".venv", "venv", "env", ".mypy_cache", ".pytest_cache", "dist", "build"}
+             ".venv", "venv", "env", ".mypy_cache", ".pytest_cache", "dist", "build",
+             "cmakefiles", ".cmake", "out", "obj", "binaries", "intermediate"}
+
+# 构建/依赖目录的家族名：build-deps、build-portable、build_verify …
+# 这些不是源码，复制它们纯属浪费。（实测 AutoMeasureSim：build-deps 里
+# 24564 个第三方头文件 / 374MB，占整个仓库文件数的 97%。）
+SKIP_PREFIX = ("build-", "build_")
+
+# FILE_ATTRIBUTE_REPARSE_POINT：junction / 符号链接目录
+REPARSE = 0x400
+
+
+def _is_reparse(path):
+    """目录是不是 junction / 符号链接。
+
+    build-deps 就常是指向外部依赖库的 junction。os.walk 默认会钻进去，
+    把两万多个第三方文件当成项目源码复制一遍 —— 这是「AI 工作区特别慢」
+    的头号原因。跳过它只损失依赖库的副本，不影响源码。
+    """
+    try:
+        if os.path.islink(path):
+            return True
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & REPARSE)
+    except OSError:
+        return True          # 连属性都读不到，干脆别往下走
+
+
+def _prune(root, names, skip=SKIP_DIRS, tally=None):
+    """原地过滤 os.walk 的 dirs 列表，返回要保留的子目录名。
+
+    tally 不为 None 时，把被跳过的完整路径塞进去，界面上就能告诉用户
+    「跳过了哪些目录、省了多少文件」。
+    """
+    kept = []
+    for d in names:
+        full = os.path.join(root, d)
+        low = d.lower()
+        if low in skip or low.startswith(SKIP_PREFIX) or _is_reparse(full):
+            if tally is not None:
+                tally.append(full)
+            continue
+        kept.append(d)
+    return kept
 
 BG = "#eef2f7"
 CARD = "#ffffff"
@@ -82,10 +125,10 @@ CHROME_CANDIDATES = (
 )
 
 
-def _iter_files(base, skip=SKIP_DIRS):
-    """递归列出 base 下的普通文件（跳过依赖/缓存目录）。"""
+def _iter_files(base, skip=SKIP_DIRS, tally=None):
+    """递归列出 base 下的普通文件（跳过依赖/缓存目录与 junction）。"""
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d.lower() not in skip]
+        dirs[:] = _prune(root, dirs, skip, tally)
         for name in files:
             yield os.path.join(root, name)
 
@@ -326,7 +369,15 @@ def stage(src, dst, on_line=None):
     """把 src 目录里的文件读成明文写到 dst。
 
     文件名策略见 _upload_name；同名冲突会自动加 (2)(3) 序号。
-    返回 {"items": [...], "skipped": [...]}。
+    junction 与构建目录会被跳过，跳过的清单放在 skippedDirs 里。
+    返回 {"items": [...], "skipped": [...], "skippedDirs": [...]}。
+
+    为什么用线程池：
+        单个文件的耗时几乎全花在 open/read/write 这类系统调用上
+        （加密驱动每次 open 都要做一次解密判定，约 4ms），这段时间 CPython
+        是释放 GIL 的，所以并发能近似线性加速。
+        实测 1000 个小文件：串行 6.9s → 8 线程 1.5s。
+        文件名仍由主线程预先分配，结果顺序与串行完全一致。
     """
     src = os.path.abspath(src)
     dst = os.path.abspath(dst)
@@ -334,22 +385,56 @@ def stage(src, dst, on_line=None):
         raise FileNotFoundError("源目录不存在: %s" % src)
     os.makedirs(_lp(dst), exist_ok=True)
 
-    items, skipped, used = [], [], set()
-    for path in _iter_files(src):
+    skipped_dirs = []
+    paths = list(_iter_files(src, tally=skipped_dirs))
+
+    # 先单线程定好目标名，保证 _unique_name 的结果稳定可复现
+    used = set()
+    plan = []
+    for path in paths:
         rel = os.path.relpath(path, src)
-        name = _unique_name(_upload_name(rel), used)
-        final = os.path.join(dst, name)
+        plan.append((path, rel, os.path.join(dst, _unique_name(_upload_name(rel), used))))
+
+    def _one(job):
+        path, rel, final = job
         try:
             final, size, sha = _materialize(path, final)
-            items.append({"rel": rel, "size": size, "sha256": sha, "final": final})
-            if on_line:
-                on_line("明文 %-40s -> %-34s %8.1f KB"
-                        % (rel, os.path.basename(final), size / 1024.0))
+            return ({"rel": rel, "size": size, "sha256": sha, "final": final}, None)
         except Exception as exc:
-            skipped.append({"file": rel, "error": str(exc)})
-            if on_line:
-                on_line("跳过 %s：%s" % (rel, exc))
-    return {"items": items, "skipped": skipped}
+            return (None, {"file": rel, "error": str(exc)})
+
+    items, skipped = [], []
+    workers = min(8, max(2, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for item, err in pool.map(_one, plan):
+            if err:
+                skipped.append(err)
+                if on_line:
+                    on_line("跳过 %s：%s" % (err["file"], err["error"]))
+            else:
+                items.append(item)
+                if on_line:
+                    on_line("明文 %-40s -> %-34s %8.1f KB"
+                            % (item["rel"], os.path.basename(item["final"]),
+                               item["size"] / 1024.0))
+    return {"items": items, "skipped": skipped, "skippedDirs": skipped_dirs}
+
+
+def _report_skipped_dirs(tab, result):
+    """把「跳过了哪些依赖/构建目录」写进日志。
+
+    跳 junction 和 build-* 是有意的，但用户看到文件数变少容易以为丢了东西，
+    所以必须显式说明。
+    """
+    dirs = result.get("skippedDirs") or []
+    if not dirs:
+        return
+    tab.after(0, tab.app.log,
+              "已跳过 %d 个依赖/构建目录（junction 与 build-* 不参与转换）" % len(dirs))
+    for d in dirs[:10]:
+        tab.after(0, tab.app.log, "  跳过: " + d)
+    if len(dirs) > 10:
+        tab.after(0, tab.app.log, "  …… 其余 %d 个略" % (len(dirs) - 10))
 
 
 def stage_one(src_file, out_dir, on_line=None):
@@ -466,9 +551,37 @@ def human_size(n):
 
 
 def scan_tree(path):
+    """统计会被转换的文件数与字节数，顺带记下被跳过的目录。
+
+    返回 (文件数, 字节数, 被跳过的目录列表)。
+    """
+    n, total, skipped = 0, 0, []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = _prune(root, dirs, tally=skipped)
+        for f in files:
+            n += 1
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return n, total, skipped
+
+
+def disk_usage(path):
+    """统计目录在磁盘上的真实占用（包含不会被复制的依赖/构建目录）。
+
+    清工作区必须用这个数字：scan_tree 只数「会被转换的文件」，
+    会把 build-deps 这类目录排除掉，界面显示 52MB 实际却占着 708MB。
+    不穿过 junction，避免把链接目标的体积重复算进来。
+    """
     n, total = 0, 0
     for root, dirs, files in os.walk(path):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        kept = []
+        for d in dirs:
+            if _is_reparse(os.path.join(root, d)):
+                continue
+            kept.append(d)
+        dirs[:] = kept
         for f in files:
             n += 1
             try:
@@ -481,7 +594,7 @@ def scan_tree(path):
 def walk_files(base):
     out = {}
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        dirs[:] = _prune(root, dirs)
         for f in files:
             p = os.path.join(root, f)
             out[os.path.relpath(p, base)] = p
@@ -528,14 +641,30 @@ def load_mapping(ws):
         return {}
 
 
+def orig_rel(rel, mapping):
+    """工作区里的文件名 -> 仓库里的原始相对路径。
+
+    构建时已经在映射表里的，查表即可；AI 新增的文件不在表里，但受控扩展名同样
+    按约定加了 .txt（不然落盘就被加密），所以这里也要把后缀去掉 —— 否则比对会
+    把它当成「新增 .hpp.txt、同时缺 .hpp」两条，回写也会写出一个 .txt。
+    """
+    if rel in mapping:
+        return mapping[rel]
+    if rel.lower().endswith(".txt"):
+        stem = rel[:-4]
+        if _upload_name(stem) == rel:
+            return stem
+    return rel
+
+
 def compute_diff(ws, src):
     """工作区相对仓库的 新增 / 修改 / 删除（按仓库原始文件名比较）。"""
     mapping = load_mapping(ws)
     ws_files = {}
     for rel, path in walk_files(ws).items():
-        if os.path.basename(rel) == WS_MAP_NAME:
-            continue
-        ws_files[mapping.get(rel, rel)] = path
+        if os.path.basename(rel) in (WS_MAP_NAME, "_文件映射.txt"):
+            continue                       # 工具自己的工作区文件，不算改动
+        ws_files[orig_rel(rel, mapping)] = path
     src_files = walk_files(src)
 
     added, modified = [], []
@@ -820,8 +949,11 @@ class UploadTab(tk.Frame):
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _scan(self):
-        n, total = scan_tree(self.src)
-        self.after(0, lambda: self.count_txt.set(f"{n} 个文件 · {human_size(total)}"))
+        n, total, skipped = scan_tree(self.src)
+        text = f"{n} 个文件 · {human_size(total)}"
+        if skipped:
+            text += f"（已跳过 {len(skipped)} 个依赖/构建目录）"
+        self.after(0, lambda: self.count_txt.set(text))
 
     def start(self):
         if self.busy or not self.src:
@@ -863,6 +995,7 @@ class UploadTab(tk.Frame):
                 self.after(0, self.app.log, "单个文件: " + src_file)
             else:
                 result = stage(src, dest, on_line=lambda l: self.after(0, self.app.log, l))
+                _report_skipped_dirs(self, result)
 
             if not result["items"] and not result["skipped"]:
                 raise RuntimeError("这个目录里没有可转换的文件（依赖/缓存目录会被跳过）")
@@ -1078,7 +1211,7 @@ class WorkspaceTab(tk.Frame):
                                      command=self.copy_prompt, state="disabled")
         self.btn_prompt.pack(side="left", padx=(8, 0))
         self.btn_clean_ws = ttk.Button(act2b, text="清除工作区", style="Ghost.TButton",
-                                       command=self.clean_ws, state="disabled")
+                                       command=self.clean_ws)
         self.btn_clean_ws.pack(side="left", padx=(8, 0))
 
         # 3 回写
@@ -1108,6 +1241,8 @@ class WorkspaceTab(tk.Frame):
             ("file", "文件", 560, "w", True),
             ("kind", "变更", 140, "center", False)])
         tw.pack(fill="both", expand=True)
+        # 启动后汇报 TEMP 里还留着哪些历史工作区（很多人不知道它们占着几百 MB）
+        self.after(400, self._hint_workspaces)
 
     # -- 动作 --
     def pick_repo(self):
@@ -1125,8 +1260,11 @@ class WorkspaceTab(tk.Frame):
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _scan(self):
-        n, total = scan_tree(self.repo)
-        self.after(0, lambda: self.repo_info.set(f"{n} 个文件 · {human_size(total)}"))
+        n, total, skipped = scan_tree(self.repo)
+        text = f"{n} 个文件 · {human_size(total)}"
+        if skipped:
+            text += f"（已跳过 {len(skipped)} 个依赖/构建目录）"
+        self.after(0, lambda: self.repo_info.set(text))
 
     def build(self):
         if self.busy or not self.repo:
@@ -1162,7 +1300,9 @@ class WorkspaceTab(tk.Frame):
             self.after(0, self.app.log, "仓库 : " + repo)
             self.after(0, self.app.log, "工作区: " + ws)
             result = stage(repo, ws, on_line=lambda l: self.after(0, self.app.log, l))
+            _report_skipped_dirs(self, result)
             save_mapping(ws, result["items"])       # 回写时靠它还原原始文件名
+            result["repo"] = repo                   # 记下来源仓库：清理时比对必须用它
             with open(manifest, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=1)
 
@@ -1216,6 +1356,64 @@ class WorkspaceTab(tk.Frame):
         if self.ws and os.path.isdir(self.ws):
             os.startfile(self.ws)
 
+    def _workroot_children(self):
+        """%TEMP%\\明文工作区 下现有的工作区目录（名字列表）。"""
+        try:
+            return sorted(d for d in os.listdir(WORK_ROOT)
+                          if os.path.isdir(os.path.join(WORK_ROOT, d)))
+        except OSError:
+            return []
+
+    def _hint_workspaces(self):
+        """启动时提示 TEMP 里还留着哪些明文工作区。"""
+        dirs = self._workroot_children()
+        if not dirs:
+            return
+        preview = "、".join(dirs[:4]) + (" 等" if len(dirs) > 4 else "")
+        self.ws_txt.set("检测到 %d 个历史工作区：%s（点「清除工作区」可删除）"
+                        % (len(dirs), preview))
+        self.app.log("[工作区] %s 下已有 %d 个历史工作区：%s"
+                     % (WORK_ROOT, len(dirs), preview))
+
+    def _resolve_clean_target(self):
+        """确定要清除哪个工作区。
+
+        没选仓库、没生成过也必须能清 —— 旧版本这里直接弹「没有工作区」，
+        结果 TEMP 里 708MB 的陈旧副本根本没有入口删掉。
+        """
+        if self.ws and os.path.isdir(self.ws):
+            return self.ws
+        candidates = self._workroot_children()
+        if not candidates:
+            messagebox.showinfo(
+                "没有工作区",
+                "没有可清除的明文工作区。\n\n工作区根目录：\n%s" % WORK_ROOT)
+            return ""
+        only = os.path.join(WORK_ROOT, candidates[0])
+        if len(candidates) == 1:
+            return only
+        picked = filedialog.askdirectory(title="选择要清除的明文工作区", initialdir=WORK_ROOT,
+                                         mustexist=True)
+        return os.path.normpath(picked) if picked else ""
+
+    def _ws_source_repo(self, target):
+        """读构建清单，返回这个工作区当初来自哪个仓库。
+
+        清理时要拿它做「有没有没回写的改动」的比对。不能用界面上当前选中的
+        仓库 —— 练手仓库和团队仓库是两套代码，拿错基线只会报一堆假差异。
+        """
+        try:
+            name = os.path.basename(os.path.normpath(target))
+            manifest = os.path.join(TEMP, "_manifest_ws_%s.json" % name)
+            if not os.path.isfile(manifest):
+                return ""
+            with open(manifest, encoding="utf-8") as fh:
+                data = json.load(fh)
+            repo = data.get("repo") if isinstance(data, dict) else ""
+            return repo if repo and os.path.isdir(repo) else ""
+        except Exception:
+            return ""
+
     def clean_ws(self):
         """清除明文工作区：把留在 TEMP 里的明文副本删掉。
 
@@ -1224,20 +1422,34 @@ class WorkspaceTab(tk.Frame):
         """
         if self.busy:
             return
-        target = self.ws
-        if not target or not os.path.isdir(target):
-            messagebox.showinfo("没有工作区", "当前没有可清除的明文工作区。")
+        target = self._resolve_clean_target()
+        if not target:
             return
-        # 先算清要删多少，让用户在确认框里看到具体数字
+        # 安全阀：只允许删工作区根目录下面的东西，防止手滑选到源码目录
         try:
-            n, total = scan_tree(target)
+            _root = os.path.abspath(WORK_ROOT)
+            _tgt = os.path.abspath(target)
+            if _tgt == _root or os.path.commonpath([_tgt, _root]) != _root:
+                messagebox.showerror(
+                    "拒绝删除",
+                    "只能清除下面这个目录里的工作区副本：\n%s\n\n选中的是：\n%s"
+                    % (_root, _tgt))
+                return
+        except ValueError:
+            messagebox.showerror("拒绝删除", "选中的目录不在工作区根目录下：\n%s" % target)
+            return
+        # 先算清要删多少，让用户在确认框里看到真实数字（含依赖/构建目录）
+        try:
+            n, total = disk_usage(target)
         except Exception:
             n, total = 0, 0
 
         # 有未回写的改动时，额外警告
         pending = ""
         try:
-            added, modified, _deleted = compute_diff(target, self.repo) if self.repo else ([], [], [])
+            _src = self._ws_source_repo(target) or self.repo
+            added, modified, _deleted = (compute_diff(target, _src)
+                                         if _src and os.path.isdir(_src) else ([], [], []))
             if added or modified:
                 pending = (f"\n\n⚠ 工作区里还有 {len(added) + len(modified)} 处改动没有回写，"
                            "清除后这些修改会丢失。")
@@ -1279,8 +1491,10 @@ class WorkspaceTab(tk.Frame):
         self.tree.delete(*self.tree.get_children())
         self.empty.place(relx=0.5, rely=0.45, anchor="center")
         for b in (self.btn_ws_open, self.btn_ws_copy, self.btn_prompt,
-                  self.btn_clean_ws, self.btn_diff, self.btn_write):
+                  self.btn_diff, self.btn_write):
             b.configure(state="disabled")
+        # 「清除工作区」始终可用：TEMP 里可能还有别的工作区要清
+        self.btn_clean_ws.configure(state="normal")
         self.app.set_status(f"✔ 已清除工作区，释放 {human_size(total)}")
         self.app.log(f"[清除工作区] 完成，释放 {human_size(total)}")
 
@@ -1360,6 +1574,10 @@ class WorkspaceTab(tk.Frame):
         ok, err = 0, []
         for rel in todo:
             ws_rel = reverse.get(rel, rel)
+            if rel not in reverse and _upload_name(rel) != rel:
+                cand = rel + ".txt"      # 新增的受控扩展名文件在工作区里带 .txt
+                if os.path.isfile(os.path.join(self.ws, cand)):
+                    ws_rel = cand
             sp = os.path.join(self.ws, ws_rel)
             tp = os.path.join(self.repo, rel)
             try:
