@@ -1,12 +1,18 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  enc-dlp-bridge launcher
-rem  ASCII only on purpose: the console code page differs between
-rem  machines, and non-ASCII text would show up as garbage and hide
+rem  enc-dlp-bridge launcher v1.3.1
+rem  ASCII only on purpose: console code pages differ between
+rem  machines, and non-ASCII text would turn into garbage and hide
 rem  the real error message.
 rem
-rem  Run this file. It finds a Python 3 and opens the GUI.
-rem  For diagnostics run:   this-file.cmd --selftest
+rem  Interpreter order:
+rem    1. python\pythonw.exe  - shipped with the package. On machines
+rem       with a document-encryption client this is usually the only
+rem       interpreter allowed to read the encrypted sources.
+rem    2. *.exe in this folder - the standalone build.
+rem    3. a system Python 3 (pyw / pythonw / py / python).
+rem
+rem  Diagnostics:  <this file> --selftest
 rem ---------------------------------------------------------------
 setlocal
 cd /d "%~dp0"
@@ -14,52 +20,88 @@ cd /d "%~dp0"
 if not exist "stage-gui.pyw" (
   echo [ERROR] stage-gui.pyw is missing in this folder.
   echo.
-  echo         Unzip the whole package first, then run this file
+  echo         Unzip the WHOLE package first, then run this file
   echo         from the unzipped folder.
   echo.
   pause
   exit /b 1
 )
 
+set "PYW="
+set "PYC="
+if exist "python\pythonw.exe" set "PYW=%~dp0python\pythonw.exe"
+if exist "python\python.exe" set "PYC=%~dp0python\python.exe"
+
+if defined PYC (
+  "%PYC%" -c "import tkinter" >nul 2>&1
+  if errorlevel 1 (
+    echo [WARN] bundled python\python.exe cannot import tkinter - falling back.
+    set "PYW="
+    set "PYC="
+  )
+)
+
 set "EXE="
-for /f "delims=" %%P in ('where pyw.exe 2^>nul') do if not defined EXE set "EXE=%%P"
-if not defined EXE for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do if not defined EXE set "EXE=%%P"
-if not defined EXE for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined EXE set "EXE=%%P"
-if not defined EXE for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined EXE set "EXE=%%P"
+for %%P in (*.exe) do if not defined EXE set "EXE=%%~fP"
 
-if not defined EXE goto :nopython
+set "SYSPYW="
+set "SYSPYC="
+if not defined PYW for /f "delims=" %%P in ('where pyw.exe 2^>nul') do if not defined SYSPYW set "SYSPYW=%%P"
+if not defined PYW if not defined SYSPYW for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do if not defined SYSPYW set "SYSPYW=%%P"
+if not defined PYC for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined SYSPYC set "SYSPYC=%%P"
+if not defined PYC if not defined SYSPYC for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined SYSPYC set "SYSPYC=%%P"
 
->>"%TEMP%\enc-dlp-bridge-launcher.log" echo [%DATE% %TIME%] exe="%EXE%" args="%*"
+>>"%TEMP%\enc-dlp-bridge-launcher.log" echo [%DATE% %TIME%] pyw="%PYW%" exe="%EXE%" syspyw="%SYSPYW%" args="%*"
 
 if /i "%~1"=="--console" goto :console
 if /i "%~1"=="--selftest" goto :console
+if /i "%~1"=="--convert" goto :console
+if /i "%~1"=="--delegate" goto :console
+if /i "%~1"=="--probe" goto :console
+if /i "%~1"=="--diag" goto :console
 
-start "" "%EXE%" "stage-gui.pyw"
-exit /b 0
+if defined PYW (
+  start "" "%PYW%" "stage-gui.pyw" %*
+  exit /b 0
+)
+if defined EXE (
+  start "" "%EXE%" %*
+  exit /b 0
+)
+if defined SYSPYW (
+  start "" "%SYSPYW%" "stage-gui.pyw" %*
+  exit /b 0
+)
+goto :nopython
 
 :console
-set "CONEXE="
-for /f "delims=" %%P in ('where python.exe 2^>nul') do if not defined CONEXE set "CONEXE=%%P"
-if not defined CONEXE for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined CONEXE set "CONEXE=%%P"
-if not defined CONEXE set "CONEXE=%EXE%"
-"%CONEXE%" "stage-gui.pyw" %*
+set "CON="
+if defined PYC set "CON=%PYC%"
+if not defined CON if defined SYSPYC set "CON=%SYSPYC%"
+if not defined CON if defined EXE set "CON=%EXE%"
+if not defined CON goto :nopython
+if defined EXE if /i "%CON%"=="%EXE%" (
+  "%CON%" %*
+) else (
+  "%CON%" "stage-gui.pyw" %*
+)
 echo.
 echo [exit code %ERRORLEVEL%]
 pause
 exit /b %ERRORLEVEL%
 
 :nopython
-echo [ERROR] Python 3 was not found on this computer.
+echo [ERROR] No usable Python 3 and no .exe found in this folder.
 echo.
-echo         This tool needs Python 3.8 or newer, with tkinter.
+echo         The package should contain:
+echo           python\pythonw.exe   (portable Python 3.14, with tkinter)
+echo           stage-gui.pyw
+echo           a .exe
 echo.
-echo         1. Download it from  https://www.python.org/downloads/
-echo         2. During setup tick BOTH:
-echo              [x] Add python.exe to PATH
-echo              [x] tcl/tk and IDLE
-echo         3. Close this window, then run this file again.
-echo.
-echo         To check from a cmd window, run:   python --version
+echo         1. Unzip the WHOLE package again (do not copy single files).
+echo         2. If python\ is missing, download the full zip from the release page.
+echo         3. Or install Python 3.8+ from https://www.python.org/downloads/
+echo            and tick BOTH "Add python.exe to PATH" and "tcl/tk and IDLE".
 echo.
 pause
 exit /b 1

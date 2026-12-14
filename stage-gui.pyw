@@ -39,10 +39,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import base64
+import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.2.1"
+VERSION = "1.3.1"
 
 try:
     import tkinter as tk
@@ -196,17 +198,205 @@ CONTROLLED_EXT = {
 }
 
 
-def _upload_name(rel):
-    """决定上传副本的文件名。
+# 探测用的扩展名：写一个同内容的小文件，再用浏览器读回头 16 字节，
+# 带头的是密文的扩展名就是「本机写盘即被加密」的受控扩展名。
+PROBE_EXTS = (
+    ".py", ".pyw", ".cpp", ".c", ".h", ".hpp", ".hxx", ".inl", ".ipp", ".cu", ".cuh",
+    ".cs", ".java", ".go", ".rs", ".js", ".ts", ".tsx", ".jsx", ".php", ".rb", ".lua",
+    ".m", ".swift", ".kt", ".sql", ".sh", ".ps1", ".bat", ".cmd", ".pl", ".r", ".cmake",
+    ".txt", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".csv", ".log",
+    ".bin", ".dat", ".plain", ".tmp",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
+    ".dwg", ".dxf", ".step", ".stp", ".png", ".jpg", ".zip", ".rar", ".7z",
+    ".mp4", ".exe", ".dll", ".lib", ".obj", ".so", ".a",
+)
 
-    * 受控扩展名（.py/.cpp/.doc …）：写原名会被驱动重新加密，
-      所以加 .txt 变成不受控扩展名，明文才保得住；
-    * 其它扩展名（.docx/.pdf/.zip/.csv …）：保持原名，这样上传后
+# 候选安全后缀：按顺序挑第一个「本机不受控」的。
+SAFE_SUFFIX_CANDIDATES = (".txt", ".plain", ".dat", ".bin", ".log", ".md", ".tmp")
+
+ENV_CACHE = os.path.join(TEMP, "encdlp-env-probe.json")
+
+# 当前生效的环境探测结果。controlled 为 None 表示还没探测（退回内置清单）。
+ENV = {"controlled": None, "safe_suffix": ".txt", "browser": False, "fallback": True,
+       "unreadable": [], "machine": "", "time": 0}
+_ENV_MEMO = None
+
+
+def _is_controlled_ext(ext, env=None):
+    """ext（可带点、大小写随意）在本机会不会被驱动加密。"""
+    env = env or ENV
+    ext = (ext or "").lower()
+    controlled = env.get("controlled")
+    if controlled is None:
+        return ext in CONTROLLED_EXT
+    return ext in controlled
+
+
+def _suffix_list(env=None):
+    """可能出现在副本名末尾的安全后缀（第一个是当前选用的）。"""
+    env = env or ENV
+    sufs = []
+    if env.get("safe_suffix"):
+        sufs.append(env["safe_suffix"])
+    for s in SAFE_SUFFIX_CANDIDATES:
+        if s not in sufs:
+            sufs.append(s)
+    return sufs
+
+
+def _upload_name(rel, env=None):
+    """决定副本的文件名。
+
+    * 本机受控扩展名（探测得出，常见是 .py/.cpp/.h/.c）：写原名会被驱动重新加密，
+      所以加一个本机不受控的安全后缀，明文才保得住；
+    * 其它扩展名（.hpp/.docx/.pdf/.zip/.csv …）：保持原名，这样上传后
       Word / PDF 阅读器 / 平台能正常识别，不需要手动改名。
+
+    以前这里写死了一份 40 个扩展名的清单，和本机实测（只有 4 个）严重不符，
+    现在改成按机器探测（probe_env），没探测到才退回内置清单。
     """
-    if os.path.splitext(rel)[1].lower() in CONTROLLED_EXT:
-        return rel + ".txt"
+    if _is_controlled_ext(os.path.splitext(rel)[1], env):
+        suf = (env or ENV).get("safe_suffix") or ".txt"
+        return rel + suf
     return rel
+
+
+def _helper_name(base, env=None):
+    """工具自己写的说明文件：.txt 若在本机受控，就换成安全后缀。"""
+    env = env or ENV
+    ext = ".txt"
+    if env.get("controlled") is not None and ext in env["controlled"]:
+        ext = env.get("safe_suffix") or ".txt"
+    return base + ext
+
+
+def env_text(env=None):
+    """把探测结果写成一行日志。"""
+    env = env or ENV
+    if env.get("fallback"):
+        return "加密环境：未探测（没有 Chrome/Edge），按内置受控清单处理"
+    controlled = env.get("controlled") or []
+    return ("加密环境：受控扩展名 %d 个（%s），安全后缀 %s"
+            % (len(controlled), "、".join(controlled) or "无",
+               env.get("safe_suffix") or "无（这台机器没有安全后缀可用）"))
+
+
+def probe_env(on_line=None, force=False):
+    """探测本机加密驱动：哪些扩展名「写盘即被加密」，哪个后缀是安全的。
+
+    做法：在 TEMP 里写一批同内容、不同扩展名的小文件，用浏览器（不在白名单里，
+    看到的就是磁盘真相）读回头 16 字节。带头的是密文 ⇒ 该扩展名受控。
+
+    结果缓存 24 小时（按机器名区分），避免每次转换都多跑一次浏览器。
+    """
+    global _ENV_MEMO
+    if _ENV_MEMO is not None and not force:
+        return _ENV_MEMO
+    machine = os.environ.get("COMPUTERNAME", "")
+    if not force and os.path.isfile(ENV_CACHE):
+        try:
+            with open(ENV_CACHE, encoding="utf-8") as fh:
+                cached = json.load(fh)
+            if (isinstance(cached, dict) and cached.get("machine") == machine
+                    and "controlled" in cached
+                    and time.time() - float(cached.get("time") or 0) < 86400):
+                _ENV_MEMO = cached
+                if on_line:
+                    on_line(env_text(cached))
+                return cached
+        except Exception:
+            pass
+
+    work = tempfile.mkdtemp(prefix="encdlp-probe-")
+    payload = b"encdlp-probe-plaintext-0123456789\n" * 4
+    paths = {}
+    try:
+        for i, ext in enumerate(PROBE_EXTS):
+            p = os.path.join(work, "p%03d%s" % (i, ext))
+            try:
+                with open(p, "wb") as fh:
+                    fh.write(payload)
+                paths[ext] = p
+            except OSError:
+                continue
+        heads = _browser_heads(list(paths.values()), wait_seconds=60)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    if not heads:
+        env = {"time": time.time(), "machine": machine, "controlled": None,
+               "safe_suffix": ".txt", "browser": False, "fallback": True,
+               "unreadable": []}
+        _ENV_MEMO = env
+        if on_line:
+            on_line(env_text(env))
+        return env
+
+    controlled, unreadable = [], []
+    for ext, p in paths.items():
+        h = heads.get(p)
+        if h is None:
+            unreadable.append(ext)
+        elif h.startswith(TSD_HEADER):
+            controlled.append(ext)
+    safe = None
+    for s in SAFE_SUFFIX_CANDIDATES:
+        if s not in controlled and s not in unreadable:
+            safe = s
+            break
+    env = {"time": time.time(), "machine": machine,
+           "controlled": sorted(controlled), "unreadable": sorted(unreadable),
+           "safe_suffix": safe, "browser": True, "fallback": False}
+    try:
+        with open(ENV_CACHE, "w", encoding="utf-8") as fh:
+            json.dump(env, fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+    _ENV_MEMO = env
+    if on_line:
+        on_line(env_text(env))
+    return env
+
+
+class SourceUnreadable(Exception):
+    """源文件在本进程里读出来还是密文 —— 当前进程没被加密客户端放行。"""
+
+    def __init__(self, detail, paths):
+        super().__init__("源文件在本机解不开（当前进程未被加密客户端放行）")
+        self.detail = detail
+        self.paths = paths
+
+
+def preflight_sources(paths, env=None, on_line=None, limit=12):
+    """转换前抽样确认「本进程读得到明文」。
+
+    只要有一个源文件读出来还带密文头，就说明当前进程不在加密客户端的白名单里
+    （最常见的原因：用的是打包出来的 exe）。继续转换只会得到一堆缺文件或密文，
+    所以必须立刻停下，绝不能「看起来成功」。
+
+    返回 (ok, 详情文本, 出问题的源文件列表)。
+    """
+    env = env or ENV
+    pri, rest = [], []
+    for p in paths:
+        (pri if _is_controlled_ext(os.path.splitext(p)[1], env) else rest).append(p)
+    sample = (pri[:8] + rest[:4])[:limit]
+    bad = []
+    for p in sample:
+        try:
+            with open(_lp(p), "rb") as fh:
+                head = fh.read(len(TSD_HEADER))
+        except OSError as exc:
+            bad.append((p, "读取失败：%s" % exc))
+            continue
+        if head == TSD_HEADER:
+            bad.append((p, "读到的是密文"))
+    if bad:
+        detail = "\n".join("  %s — %s" % (os.path.basename(p), why) for p, why in bad[:8])
+        return False, detail, [p for p, _ in bad]
+    if on_line:
+        on_line("预检通过：抽样 %d 个源文件都能读到明文" % len(sample))
+    return True, "", []
 
 
 def is_encrypted(path):
@@ -322,6 +512,47 @@ def _browser_heads(paths, wait_seconds=25):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _browser_heads_batched(paths, on_progress=None, batch=600, workers=3):
+    """大目录分批做浏览器校验。
+
+    一次塞太多 URL 会超出 --virtual-time-budget，浏览器直接超时返回空，
+    结果就是「看起来校验过了其实没校验」。所以分批 + 并发。
+
+    返回 (heads, failed_paths)：failed_paths 是整批都没跑成的那些路径，
+    调用方要把它们算作「未能校验」，不能当成通过。
+    """
+    paths = list(paths)
+    if not paths:
+        return {}, []
+    chunks = [paths[i:i + batch] for i in range(0, len(paths), batch)]
+    out, failed = {}, []
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for chunk, part in zip(chunks, pool.map(
+                lambda c: _browser_heads(c, wait_seconds=90), chunks)):
+            if part:
+                out.update(part)
+                done += len(part)
+                if on_progress:
+                    on_progress(done, len(paths))
+            else:
+                # 整批失败：缩小批次再试一次，仍失败就如实记为未校验
+                half = [chunk[i:i + 150] for i in range(0, len(chunk), 150)]
+                got = {}
+                with ThreadPoolExecutor(max_workers=workers) as pool2:
+                    for sub, p2 in zip(half, pool2.map(
+                            lambda c: _browser_heads(c, wait_seconds=120), half)):
+                        if p2:
+                            got.update(p2)
+                        else:
+                            failed.extend(sub)
+                out.update(got)
+                done += len(got)
+                if on_progress:
+                    on_progress(done, len(paths))
+    return out, failed
+
+
 def search_head(blob):
     """从 --dump-dom 的输出里取出 HEADHEX...ENDHEAD 之间的内容。"""
     m = re.search(rb"HEADHEX([^<]*)ENDHEAD", blob or b"")
@@ -375,7 +606,7 @@ def _unique_name(name, used):
 
 
 def _materialize(src_file, final, on_line=None):
-    """把 src_file 读成明文写到 final，返回 (最终路径, 大小, sha256)。
+    """把 src_file 读成明文写到 final，返回 (最终路径, 大小, sha256, 源文件头 hex)。
 
     读源（驱动对 python 透明解密）-> 写 <final>.bin（不受控扩展名）
     -> 确认中间副本没有加密头 -> os.replace 改名（只动元数据）。
@@ -412,14 +643,17 @@ def _materialize(src_file, final, on_line=None):
     if os.path.exists(_lp(final)):
         os.remove(_lp(final))
     os.replace(_lp(tmp), _lp(final))
-    return final, size, digest.hexdigest()
+    return final, size, digest.hexdigest(), first.hex()
 
 
-def stage(src, dst, on_line=None):
+def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
     """把 src 目录里的文件读成明文写到 dst。
 
     文件名策略见 _upload_name；同名冲突会自动加 (2)(3) 序号。
     junction 与构建目录会被跳过，跳过的清单放在 skippedDirs 里。
+    on_progress(done, total) 每完成一个文件回调一次，界面用它画百分比进度条。
+    preflight=True 时先抽样确认「本进程读得到明文」，读不到立刻抛 SourceUnreadable，
+    绝不做「看起来成功、其实丢了一堆 .cpp/.py」的转换。
     返回 {"items": [...], "skipped": [...], "skippedDirs": [...]}。
 
     为什么用线程池：
@@ -434,39 +668,61 @@ def stage(src, dst, on_line=None):
     if not os.path.isdir(src):
         raise FileNotFoundError("源目录不存在: %s" % src)
     os.makedirs(_lp(dst), exist_ok=True)
+    env = env or ENV
 
     skipped_dirs = []
     paths = list(_iter_files(src, tally=skipped_dirs))
+
+    if preflight and paths:
+        ok, detail, bad_paths = preflight_sources(paths, env, on_line)
+        if not ok:
+            raise SourceUnreadable(detail, bad_paths)
 
     # 先单线程定好目标名，保证 _unique_name 的结果稳定可复现
     used = set()
     plan = []
     for path in paths:
         rel = os.path.relpath(path, src)
-        plan.append((path, rel, os.path.join(dst, _unique_name(_upload_name(rel), used))))
+        plan.append((path, rel, os.path.join(dst, _unique_name(_upload_name(rel, env), used))))
 
     def _one(job):
         path, rel, final = job
         try:
-            final, size, sha = _materialize(path, final)
-            return ({"rel": rel, "size": size, "sha256": sha, "final": final}, None)
+            final, size, sha, head = _materialize(path, final)
+            return ({"rel": rel, "src": path, "size": size, "sha256": sha,
+                     "head": head, "final": final}, None)
         except Exception as exc:
-            return (None, {"file": rel, "error": str(exc)})
+            return (None, {"file": rel, "src": path, "error": str(exc)})
 
-    items, skipped = [], []
+    total = len(plan)
+    results = [None] * total
+    done = 0
     workers = min(8, max(2, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for item, err in pool.map(_one, plan):
-            if err:
-                skipped.append(err)
-                if on_line:
-                    on_line("跳过 %s：%s" % (err["file"], err["error"]))
-            else:
-                items.append(item)
-                if on_line:
-                    on_line("明文 %-40s -> %-34s %8.1f KB"
-                            % (item["rel"], os.path.basename(item["final"]),
-                               item["size"] / 1024.0))
+        fut_map = {pool.submit(_one, job): i for i, job in enumerate(plan)}
+        for fut in as_completed(fut_map):
+            results[fut_map[fut]] = fut.result()
+            done += 1
+            if on_progress:
+                on_progress(done, total)
+
+    items, skipped = [], []
+    n_ok = 0
+    for item, err in results:
+        if err:
+            skipped.append(err)
+            if on_line:
+                on_line("跳过 %s：%s" % (err["file"], err["error"]))
+        else:
+            items.append(item)
+            n_ok += 1
+            # 逐行日志在两万多个文件时会拖垮界面，只打前 30 个 + 每 500 个一条
+            if on_line and (n_ok <= 30 or n_ok % 500 == 0):
+                on_line("明文 %-40s -> %-34s %8.1f KB"
+                        % (item["rel"], os.path.basename(item["final"]),
+                           item["size"] / 1024.0))
+    if on_line:
+        on_line("转换完成：成功 %d，跳过 %d" % (len(items), len(skipped)))
     return {"items": items, "skipped": skipped, "skippedDirs": skipped_dirs}
 
 
@@ -487,70 +743,125 @@ def _report_skipped_dirs(tab, result):
         tab.after(0, tab.app.log, "  …… 其余 %d 个略" % (len(dirs) - 10))
 
 
-def stage_one(src_file, out_dir, on_line=None):
+def stage_one(src_file, out_dir, on_line=None, env=None):
     """单个文件 → 明文副本。"""
     src_file = os.path.abspath(src_file)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isfile(src_file):
         raise FileNotFoundError("文件不存在: %s" % src_file)
     os.makedirs(_lp(out_dir), exist_ok=True)
+    env = env or ENV
+    ok, detail, bad_paths = preflight_sources([src_file], env, on_line)
+    if not ok:
+        raise SourceUnreadable(detail, bad_paths)
     rel = os.path.basename(src_file)
-    final = os.path.join(out_dir, _upload_name(rel))
-    final, size, sha = _materialize(src_file, final)
+    final = os.path.join(out_dir, _upload_name(rel, env))
+    final, size, sha, head = _materialize(src_file, final)
     if on_line:
         on_line("明文 %-40s -> %-34s %8.1f KB" % (rel, os.path.basename(final), size / 1024.0))
-    return {"items": [{"rel": rel, "size": size, "sha256": sha, "final": final}], "skipped": []}
+    return {"items": [{"rel": rel, "src": src_file, "size": size, "sha256": sha,
+                       "head": head, "final": final}], "skipped": []}
 
 
-def rescue_ciphertext(dest, items, on_line=None):
-    """自愈：浏览器判定为密文的副本，改名成 .txt 之后重新校验。
+def _head_bad(it, head):
+    """浏览器读到的头 16 字节是否说明「这份副本不是明文」。
 
-    适用场景：某个扩展名其实也被驱动管控（我们的受控清单没覆盖到）。
-    改名只动元数据，不会改变内容；如果本来就写着密文，改名也救不回来，
-    这时保留原样让上层报错，用户知道要重发或走解密授权。
-
-    返回未能修复的相对路径列表。
+    三种情况都算坏：
+      * 浏览器打不开；
+      * 带 TSD 密文头；
+      * 和 python 从源文件读到的头不一样 —— 换个加密厂商（头不是 TSD）也能抓出来。
     """
-    bad, checked = _browser_verify(dest, items)
-    if not checked or not bad:
-        return []
+    if head is None or head.startswith(TSD_HEADER):
+        return True
+    want = it.get("head")
+    return bool(want) and head.hex() != want
 
-    retry = []
-    for it in items:
-        rel = os.path.relpath(it["final"], dest)
-        if rel not in bad:
+
+def _rescue_one(it, env=None, on_line=None):
+    """从源文件重新生成一个换了安全后缀的副本。成功返回 True。
+
+    为什么必须重写而不是只改名：
+        驱动是在「写入受控扩展名」的那一刻把内容加密的。文件一旦变成密文，
+        再改名也不会自己变回明文（v1.2.1 只改名，实测救不回来）。
+    """
+    env = env or ENV
+    src = it.get("src")
+    if not src or not os.path.isfile(_lp(src)):
+        return False
+    cur = it["final"]
+    for suf in _suffix_list(env):
+        if cur.lower().endswith(suf):
             continue
-        if it["final"].lower().endswith(".txt"):
-            retry.append(it)          # 已经是 .txt 还密文，改名没意义
-            continue
-        new_final = it["final"] + ".txt"
+        new_final = cur + suf
         try:
-            os.replace(_lp(it["final"]), _lp(new_final))
-        except OSError as exc:
+            if os.path.exists(_lp(new_final)):
+                os.remove(_lp(new_final))
+            _, size, sha, head = _materialize(src, new_final)
+        except Exception as exc:
             if on_line:
-                on_line("改名失败 %s：%s" % (rel, exc))
-            retry.append(it)
+                on_line("自愈失败 %s：%s" % (os.path.basename(cur), exc))
             continue
+        try:
+            os.remove(_lp(cur))
+        except OSError:
+            pass
         if on_line:
-            on_line("浏览器读到密文，已改名为 %s" % os.path.basename(new_final))
+            on_line("自愈：%s -> %s" % (os.path.basename(cur), os.path.basename(new_final)))
         it["final"] = new_final
+        it["size"] = size
+        it["sha256"] = sha
+        it["head"] = head
+        return True
+    return False
 
-    if not retry:
-        return []
-    # 只复核被改过名的那些，文件少，仍然只启动一次浏览器
-    heads = _browser_heads([it["final"] for it in retry])
-    still_bad = []
-    for it in retry:
-        head = heads.get(it["final"])
-        if head is None or head.startswith(TSD_HEADER):
-            still_bad.append(os.path.relpath(it["final"], dest))
-    return still_bad
+
+def verify_and_rescue(dest, items, env=None, on_line=None, on_progress=None):
+    """浏览器视角全量校验 + 自愈。
+
+    为什么要全量：只抽查会漏掉「大部分是明文、少数被重新加密」的情况，
+    而平台上传时任何一份密文都会让整个包不可用。工作区模式以前完全没有这一步，
+    所以会静默产出密文（v1.2.1 的严重 bug）。
+
+    返回 {"blocked": [...], "unverified": [...], "checked": bool, "rescued": n}。
+    blocked = 自愈后浏览器仍读不到明文；unverified = 浏览器整批没跑成、没法判定。
+    """
+    if not items:
+        return {"blocked": [], "unverified": [], "checked": False, "rescued": 0}
+    env = env or ENV
+    finals = [it["final"] for it in items]
+    heads, failed = _browser_heads_batched(finals, on_progress=on_progress)
+    if not heads and failed:
+        return {"blocked": [], "unverified": sorted(failed), "checked": False, "rescued": 0}
+
+    unverified = set(failed)
+    bad = [it for it in items
+           if it["final"] not in unverified and _head_bad(it, heads.get(it["final"]))]
+    if not bad:
+        return {"blocked": [], "unverified": sorted(unverified), "checked": True, "rescued": 0}
+
+    if on_line:
+        on_line("浏览器判定 %d 个副本不是明文，开始自愈（从源文件重新生成并换名）" % len(bad))
+    retried = []
+    for it in bad:
+        if _rescue_one(it, env, on_line):
+            retried.append(it)
+    if retried:
+        h2 = _browser_heads([it["final"] for it in retried], wait_seconds=90)
+        for it in retried:
+            heads[it["final"]] = h2.get(it["final"])
+
+    blocked = []
+    for it in bad:
+        if _head_bad(it, heads.get(it["final"])):
+            blocked.append(os.path.relpath(it["final"], dest))
+    return {"blocked": sorted(set(blocked)), "unverified": sorted(unverified),
+            "checked": True, "rescued": len(retried)}
 
 
 # ---------------- 通用 ----------------
 
 
-def _check_plain(dest, items):
+def _check_plain(dest, items, env=None):
     """校验暂存结果：文件存在、没有被写入密文、哈希一致。
 
     这是「文件层面」的检查；是否对浏览器可读由 _browser_verify / rescue_ciphertext 保证。
@@ -563,9 +874,10 @@ def _check_plain(dest, items):
     try:
         os.makedirs(_lp(dest), exist_ok=True)
         if renamed:
-            with open(_lp(os.path.join(dest, "_文件映射.txt")), "w", encoding="utf-8") as fh:
-                fh.write("下面这些文件的原名会被加密，所以加了 .txt 保住明文。\n")
-                fh.write("上传后把结尾的 .txt 去掉即可还原原名。\n\n")
+            with open(_lp(os.path.join(dest, _helper_name("_文件映射", env))),
+                      "w", encoding="utf-8") as fh:
+                fh.write("下面这些文件的原名在这台电脑上会被加密，所以加了后缀保住明文。\n")
+                fh.write("上传后把结尾的后缀去掉即可还原原名。\n\n")
                 for up, orig in renamed:
                     fh.write("%s  →  %s\n" % (up, orig))
     except OSError:
@@ -659,62 +971,92 @@ def file_hash(path):
     return h.hexdigest()
 
 
-WS_MAP_NAME = "_工作区映射.json"
+WS_MAP_BASE = "_工作区映射"
+WS_MAP_NAME = WS_MAP_BASE + ".json"
 
 
-def save_mapping(ws, items):
+def _map_names(env=None):
+    """映射表可能用的文件名：.json 受控就换安全后缀。"""
+    env = env or ENV
+    names = [WS_MAP_NAME]
+    if env.get("controlled") is not None and ".json" in env["controlled"]:
+        names.insert(0, WS_MAP_BASE + (env.get("safe_suffix") or ".txt"))
+    for s in _suffix_list(env):
+        cand = WS_MAP_BASE + s
+        if cand not in names:
+            names.append(cand)
+    return names
+
+
+def _tool_file_names(env=None):
+    """工具自己写进副本目录的文件名，比对时必须忽略。"""
+    names = set(_map_names(env))
+    for base in ("_文件映射", "_转换报告"):
+        names.add(_helper_name(base, env))
+        for s in _suffix_list(env):
+            names.add(base + s)
+    return names
+
+
+def save_mapping(ws, items, env=None):
     """记下「工作区里的文件名 → 仓库里的原始相对路径」，回写时据此还原。
 
-    代码类文件进工作区时会加 .txt（否则落盘就被加密），
-    回写必须写回原名，否则仓库里会多出一堆 .txt。
+    代码类文件进工作区时会加安全后缀（否则落盘就被加密），
+    回写必须写回原名，否则仓库里会多出一堆 .txt/.plain。
     """
     mapping = {os.path.relpath(it["final"], ws): it["rel"] for it in items}
     try:
         os.makedirs(_lp(ws), exist_ok=True)
-        with open(_lp(os.path.join(ws, WS_MAP_NAME)), "w", encoding="utf-8") as fh:
+        with open(_lp(os.path.join(ws, _map_names(env)[0])), "w", encoding="utf-8") as fh:
             json.dump(mapping, fh, ensure_ascii=False, indent=1)
     except OSError:
         pass
     return mapping
 
 
-def load_mapping(ws):
+def load_mapping(ws, env=None):
     """读回 save_mapping 写的映射；不存在就返回空字典（等价于不改名）。"""
-    path = os.path.join(ws, WS_MAP_NAME)
-    if not os.path.isfile(_lp(path)):
-        return {}
-    try:
-        with open(_lp(path), encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    for name in _map_names(env):
+        path = os.path.join(ws, name)
+        if not os.path.isfile(_lp(path)):
+            continue
+        try:
+            with open(_lp(path), encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return {}
 
 
-def orig_rel(rel, mapping):
+def orig_rel(rel, mapping, env=None):
     """工作区里的文件名 -> 仓库里的原始相对路径。
 
     构建时已经在映射表里的，查表即可；AI 新增的文件不在表里，但受控扩展名同样
-    按约定加了 .txt（不然落盘就被加密），所以这里也要把后缀去掉 —— 否则比对会
+    按约定加了安全后缀（不然落盘就被加密），所以这里也要把后缀去掉 —— 否则比对会
     把它当成「新增 .hpp.txt、同时缺 .hpp」两条，回写也会写出一个 .txt。
     """
     if rel in mapping:
         return mapping[rel]
-    if rel.lower().endswith(".txt"):
-        stem = rel[:-4]
-        if _upload_name(stem) == rel:
-            return stem
+    low = rel.lower()
+    for suf in _suffix_list(env):
+        if low.endswith(suf):
+            stem = rel[:-len(suf)]
+            if _is_controlled_ext(os.path.splitext(stem)[1], env):
+                return stem
     return rel
 
 
-def compute_diff(ws, src):
+def compute_diff(ws, src, env=None):
     """工作区相对仓库的 新增 / 修改 / 删除（按仓库原始文件名比较）。"""
-    mapping = load_mapping(ws)
+    mapping = load_mapping(ws, env)
+    ignore = _tool_file_names(env)
     ws_files = {}
     for rel, path in walk_files(ws).items():
-        if os.path.basename(rel) in (WS_MAP_NAME, "_文件映射.txt"):
+        if os.path.basename(rel) in ignore:
             continue                       # 工具自己的工作区文件，不算改动
-        ws_files[orig_rel(rel, mapping)] = path
+        ws_files[orig_rel(rel, mapping, env)] = path
     src_files = walk_files(src)
 
     added, modified = [], []
@@ -729,6 +1071,55 @@ def compute_diff(ws, src):
             modified.append(rel)
     deleted = [rel for rel in src_files if rel not in ws_files]
     return sorted(added), sorted(modified), sorted(deleted)
+
+
+def write_report(dest, data, env=None):
+    """写一份人读得懂的转换报告，返回路径（写不了返回 None）。
+
+    报告用安全后缀命名，保证它自己不会被加密 —— 否则出事时连报告都读不了。
+    """
+    env = env or ENV
+    path = os.path.join(dest, _helper_name("_转换报告", env))
+    skipped = data.get("skipped") or []
+    blocked = data.get("blocked") or []
+    unverified = data.get("unverified") or []
+    lines = [
+        "明文中转工具 v%s 转换报告" % VERSION,
+        "生成时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        "输出目录：%s" % dest,
+        "",
+        "【本机加密环境】",
+        "  " + env_text(env),
+        "  浏览器级校验：%s" % ("已执行" if data.get("browserChecked") else "未执行"),
+        "",
+        "【结果】",
+        "  成功转明文：%d" % data.get("okCount", 0),
+        "  跳过（源文件解不开等）：%d" % len(skipped),
+        "  浏览器仍读不到明文：%d" % len(blocked),
+        "  未能校验：%d" % len(unverified),
+        "",
+    ]
+    for title, rows in (("跳过的文件", skipped), ("仍不是明文的文件", blocked),
+                        ("未能校验的文件", unverified)):
+        if not rows:
+            continue
+        lines.append("【%s】" % title)
+        for r in rows[:200]:
+            if isinstance(r, dict):
+                lines.append("  %s — %s" % (r.get("file", ""), r.get("error", "")))
+            else:
+                lines.append("  %s" % r)
+        if len(rows) > 200:
+            lines.append("  …… 其余 %d 个略" % (len(rows) - 200))
+        lines.append("")
+    lines.append("结论：" + ("全部文件均为明文，可以放心上传 / 交给 AI。"
+                            if data.get("ok") else "存在异常，这份副本请勿使用。"))
+    try:
+        with open(_lp(path), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError:
+        return None
+    return path
 
 
 # ---------------- 界面构件 ----------------
@@ -816,6 +1207,8 @@ class App(tk.Tk):
         head = tk.Frame(self, bg="#0f172a", height=int(76 * self.s))
         head.pack(fill="x")
         head.pack_propagate(False)
+        ttk.Button(head, text="环境诊断", style="Ghost.TButton",
+                   command=self.diag).pack(side="right", padx=26, pady=18)
         tk.Label(head, text="明文中转工具", bg="#0f172a", fg="#ffffff",
                  font=(FONT, 15, "bold")).pack(anchor="w", padx=26, pady=(14, 0))
         tk.Label(head, text="绕过文档透明加密：给浏览器上传用，也给 AI 读代码用",
@@ -850,6 +1243,43 @@ class App(tk.Tk):
         w, h = self.winfo_width(), self.winfo_height()
         self.geometry(f"+{(self.winfo_screenwidth() - w) // 2}+{max(0, (self.winfo_screenheight() - h) // 5)}")
 
+    def diag(self):
+        """环境诊断：当前程序能不能解密、哪些扩展名受控、有没有可用的 Python。
+
+        「能不能解密」这一步要用户挑一个加密文件 —— 这是唯一能区分
+        「文件没加密」和「程序没被加密客户端放行」的办法。
+        """
+        env = probe_env(force=True)
+        lines = ["明文中转工具 v%s 诊断" % VERSION,
+                 "时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "运行方式：%s" % ("打包 exe" if getattr(sys, "frozen", False) else "Python 脚本"),
+                 "浏览器：%s" % (_find_chrome() or "未找到"),
+                 env_text(env),
+                 "可用 Python：%s" % (find_python() or "未找到")]
+        f = filedialog.askopenfilename(title="选一个加密文件，测试当前程序能不能解密（可取消）")
+        if f:
+            try:
+                with open(_lp(f), "rb") as fh:
+                    py = fh.read(16)
+            except OSError as exc:
+                py = None
+                lines.append("读取失败：%s" % exc)
+            bh = _browser_heads([f], wait_seconds=60).get(f)
+            lines.append("文件：%s" % f)
+            lines.append("本程序读到：%s（%s）" % (_cli_tag(py), py.hex() if py else "-"))
+            lines.append("浏览器读到：%s（%s）" % (_cli_tag(bh), bh.hex() if bh else "-"))
+            if py and py.startswith(TSD_HEADER):
+                lines.append("结论：当前程序读不到明文 —— 它没被加密客户端放行，"
+                             "请改用 Python 版或让 IT 加白名单。")
+            elif py and bh and bh.startswith(TSD_HEADER):
+                lines.append("结论：当前程序可以解密这个文件，转换没问题。")
+            else:
+                lines.append("结论：这个文件在磁盘上不是密文，无法据此判断；"
+                             "换一个加密文件再测一次。")
+        text = "\n".join(lines)
+        path = _cli_dump(lines, "明文中转工具-诊断", env)
+        messagebox.showinfo("环境诊断", text + ("\n\n已写入：\n%s" % path if path else ""))
+
     # 共享
     def set_status(self, text):
         self.status.set(text)
@@ -877,6 +1307,15 @@ class App(tk.Tk):
         self.set_status(f"{hint}：{text}")
 
 
+def _preview(names, limit=8):
+    """对话框里只列前几个文件名，避免弹出一屏乱码。"""
+    names = [n for n in names if n]
+    out = "  " + "\n  ".join(names[:limit])
+    if len(names) > limit:
+        out += "\n  …… 其余 %d 个略" % (len(names) - limit)
+    return out or "  （无）"
+
+
 def make_table(parent, cols, height=7):
     wrap = tk.Frame(parent, bg=CARD)
     tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings", height=height)
@@ -895,8 +1334,55 @@ def make_table(parent, cols, height=7):
     return wrap, tree, empty
 
 
+class ProgMixin:
+    """确定性进度条：已处理 / 总数 / 百分比 / 还剩多少。"""
+
+    def _make_prog(self, parent):
+        self.bar = ttk.Progressbar(parent, mode="determinate", maximum=100, value=0,
+                                   style="Bar.Horizontal.TProgressbar")
+        self.prog_txt = tk.StringVar(value="")
+        self.prog_lbl = tk.Label(parent, textvariable=self.prog_txt, bg=CARD, fg=MUTED,
+                                 font=(FONT, 9), anchor="w")
+
+    def prog_show(self, text="准备中…"):
+        self.bar.configure(maximum=100, value=0)
+        self.prog_txt.set(text)
+        if not self.bar.winfo_ismapped():
+            self.bar.pack(fill="x", pady=(12, 0))
+        if not self.prog_lbl.winfo_ismapped():
+            self.prog_lbl.pack(fill="x", pady=(4, 0))
+
+    def prog_hide(self):
+        try:
+            self.bar.pack_forget()
+            self.prog_lbl.pack_forget()
+        except Exception:
+            pass
+        self.prog_txt.set("")
+
+    def prog_set(self, done, total, phase="转换"):
+        if not total:
+            return
+        self.bar.configure(maximum=total, value=done)
+        self.prog_txt.set("%s：%d / %d（%.1f%%）· 还剩 %d 个"
+                          % (phase, done, total, done * 100.0 / total, total - done))
+
+    def prog_text(self, text):
+        self.prog_txt.set(text)
+
+    def prog_cb(self, phase):
+        """给后台线程用的回调：节流后再回主线程刷新界面。"""
+        last = [0]
+
+        def cb(done, total):
+            if done == total or done <= 20 or done - last[0] >= 20:
+                last[0] = done
+                self.after(0, self.prog_set, done, total, phase)
+        return cb
+
+
 # ---------------- 模式一：上传中转 ----------------
-class UploadTab(tk.Frame):
+class UploadTab(ProgMixin, tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, bg=BG)
         self.app = app
@@ -933,7 +1419,7 @@ class UploadTab(tk.Frame):
         self.btn_run.pack(side="left")
         ttk.Entry(act, textvariable=self.name, width=18).pack(side="left", padx=(12, 6))
         tk.Label(act, text="中转目录名", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
-        self.bar = ttk.Progressbar(col2, mode="indeterminate", style="Bar.Horizontal.TProgressbar")
+        self._make_prog(col2)
 
         c3, col3, self.badge3 = make_step(body, "3", "上传到平台",
                                           "在平台的文件选择框里按 Ctrl+L，粘贴下面的路径", "#cbd5e1")
@@ -1019,8 +1505,7 @@ class UploadTab(tk.Frame):
             pass
         self.btn_run.configure(state="disabled")
         self.app.set_status("正在转换，请稍候…")
-        self.bar.pack(fill="x", pady=(12, 0))
-        self.bar.start(12)
+        self.prog_show("准备中…")
         threading.Thread(target=self._work, args=(self.src, name), daemon=True).start()
 
     def _work(self, src, name):
@@ -1039,45 +1524,52 @@ class UploadTab(tk.Frame):
                 shutil.rmtree(dest, ignore_errors=True)
             self.after(0, self.app.log, "源目录 : " + src)
             self.after(0, self.app.log, "中转目录: " + dest)
+            log = lambda l: self.after(0, self.app.log, l)
+            self.after(0, self.prog_text, "正在探测本机加密环境…")
+            env = probe_env(on_line=log)
             if src_file:
-                result = stage_one(
-                    src_file, dest, on_line=lambda l: self.after(0, self.app.log, l))
+                result = stage_one(src_file, dest, on_line=log, env=env)
                 self.after(0, self.app.log, "单个文件: " + src_file)
             else:
-                result = stage(src, dest, on_line=lambda l: self.after(0, self.app.log, l))
+                result = stage(src, dest, on_line=log, env=env,
+                               on_progress=self.prog_cb("转换"))
                 _report_skipped_dirs(self, result)
 
             if not result["items"] and not result["skipped"]:
                 raise RuntimeError("这个目录里没有可转换的文件（依赖/缓存目录会被跳过）")
 
-            # 浏览器视角校验 + 自愈：判定为密文的副本自动改名成 .txt 再验一次。
-            # 只启动一次浏览器，耗时与文件数量基本无关。
-            if _find_chrome():
-                still_bad = rescue_ciphertext(
-                    dest, result["items"], on_line=lambda l: self.after(0, self.app.log, l))
-            else:
-                # 没装 Chrome/Edge 也能用，只是少了浏览器级复核，要明确告知
-                still_bad = []
+            # 浏览器视角全量校验 + 自愈。分批跑，避免「看起来校验过其实超时」。
+            vres = verify_and_rescue(dest, result["items"], env=env, on_line=log,
+                                     on_progress=self.prog_cb("浏览器校验"))
+            if not vres["checked"]:
                 self.after(0, self.app.log,
-                           "提示：未找到 Chrome/Edge，浏览器级复核已跳过"
-                           "（哈希与文件头校验仍有效）。")
-            bad, rows = _check_plain(dest, result["items"])
+                           "提示：浏览器级复核没能执行（没有 Chrome/Edge 或整批超时），"
+                           "本次结果不能算「已确认明文」。")
+            bad, rows = _check_plain(dest, result["items"], env)
 
             with open(manifest, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=1)
 
-            total_bad = bad + len(still_bad)
-            data = {"ok": total_bad == 0,
+            blocked = vres["blocked"]
+            total_bad = bad + len(blocked)
+            ok_count = len(rows) - bad
+            data = {"ok": (total_bad == 0 and not result["skipped"]
+                           and not vres["unverified"] and vres["checked"]),
                     "total": len(rows),
                     "failed": total_bad,
                     "bad": bad,
+                    "okCount": ok_count,
+                    "browserChecked": vres["checked"],
+                    "rescued": vres["rescued"],
                     "skippedCount": len(result["skipped"]),
                     "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0,
                                "ok": w == "OK", "why": w} for r, s, w in rows],
                     "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
                     "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
-                    "blocked": still_bad,
+                    "blocked": blocked,
+                    "unverified": vres["unverified"],
                     "dest": dest}
+            data["report"] = write_report(dest, data, env)
             with open(report, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
 
@@ -1086,12 +1578,16 @@ class UploadTab(tk.Frame):
                     self.after(0, self.app.log,
                                "%-40s %8.1fKB  %s" % (rel, (size or 0) / 1024.0, why))
             self.after(0, self.app.log,
-                       "完成：%d 个文件已转明文，%d 个跳过，%d 个失败"
-                       % (len(rows) - bad, len(result["skipped"]), total_bad))
-            if still_bad:
+                       "完成：%d 个文件已转明文，%d 个跳过，%d 个失败，%d 个未校验"
+                       % (ok_count, len(result["skipped"]), total_bad,
+                          len(vres["unverified"])))
+            if blocked:
                 self.after(0, self.app.log,
                            "以下文件连浏览器都读不到明文（源文件在本机解不开）："
-                           + "、".join(still_bad))
+                           + "、".join(blocked[:20]))
+        except SourceUnreadable as e:
+            self.after(0, self._unreadable, str(e), e.detail, e.paths)
+            return
         except Exception as e:
             self.after(0, self._fail, f"转换失败：{e}")
             return
@@ -1099,8 +1595,7 @@ class UploadTab(tk.Frame):
 
     def _reset(self):
         self.busy = False
-        self.bar.stop()
-        self.bar.pack_forget()
+        self.prog_hide()
         self.btn_pick.configure(state="normal")
         try:
             self.btn_pick_file.configure(state="normal")
@@ -1112,6 +1607,24 @@ class UploadTab(tk.Frame):
         self._reset()
         self.app.set_status(msg)
         messagebox.showerror("转换失败", msg)
+
+    def _unreadable(self, msg, detail, paths=None):
+        """源文件读出来是密文：这是「用错进程」而不是「文件坏了」，要说人话。"""
+        self._reset()
+        text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
+                "所以源文件读出来还是密文，转换已经中止（没有生成任何残缺副本）。\n\n"
+                "抽样的问题文件：\n%s\n\n"
+                "解决办法：\n"
+                "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
+                "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
+                "  2. 或者让 IT 把这个工具加进加密客户端白名单。" % detail)
+        if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
+            ok, note = delegate_to_python(paths)
+            if ok:
+                self.app.set_status(note)
+                self.after(800, self.app.destroy)
+            else:
+                messagebox.showerror("无法改用 Python", note)
 
     def _done(self, data):
         self._reset()
@@ -1136,28 +1649,37 @@ class UploadTab(tk.Frame):
                                      "跳过：%s" % (item.get("error") or "")),
                              tags=("bad",))
 
+        blocked = data.get("blocked") or []
+        unverified = data.get("unverified") or []
+        rep_path = data.get("report") or ""
+        tail = ("\n\n完整清单见报告：\n%s" % rep_path) if rep_path else ""
+
         if not data.get("ok"):
+            # 任何「跳过 / 仍不是明文 / 没能校验」都必须当成失败：丢一个 .cpp 就够呛
             self.badge3.configure(bg=BAD)
-            self.app.set_status(f"✘ 有 {failed} 个文件没转成明文，先别上传")
+            self.app.set_status("✘ 转换未全部通过，先别上传")
             for b in (self.btn_open, self.btn_clean):
                 b.configure(state="normal")
-            messagebox.showwarning(
-                "有文件没转换成功",
-                f"有 {failed} 个文件没通过校验，请看红色行和日志。\n\n"
-                "如果是「源文件在本机不可解密」，说明这个文件本机没有解密权限，"
-                "需要让发送方重发，或走 IT 授权。")
-        elif skipped:
-            self.badge3.configure(bg="#d97706")
-            self.app.copy(dest, hint=f"✔ {total - failed} 个已转明文（{skipped} 个源文件解不开，已跳过）")
-            self.app.set_status(
-                f"⚠ {total} 个已转明文，另有 {skipped} 个源文件本机解不开，已跳过（见红色行）")
-            for b in (self.btn_copy, self.btn_open, self.btn_clean):
-                b.configure(state="normal")
+            parts = []
+            if skipped:
+                parts.append("有 %d 个文件被跳过（多半是源文件在本机解不开）：\n%s"
+                             % (skipped, _preview([x.get("file", "") for x in
+                                                  (data.get("skipped") or [])])))
+            if failed:
+                parts.append("有 %d 个文件没通过校验（浏览器读到的不是明文）：\n%s"
+                             % (failed, _preview(blocked)))
+            if unverified:
+                parts.append("有 %d 个文件没能用浏览器校验（浏览器不可用或整批超时）。"
+                             % len(unverified))
+            if not data.get("browserChecked"):
+                parts.append("本次没有做浏览器级复核，不能确认这些副本对上传平台是明文。")
+            messagebox.showerror("转换未全部通过",
+                                 "\n\n".join(parts) + tail)
         else:
             self.badge3.configure(bg=OK)
             for b in (self.btn_copy, self.btn_open, self.btn_clean):
                 b.configure(state="normal")
-            self.app.copy(dest, hint=f"✔ {total} 个文件已转明文，路径已复制")
+            self.app.copy(dest, hint=f"✔ {total} 个文件已转明文并逐个通过浏览器校验")
 
     def open_dest(self):
         p = self.path_txt.get()
@@ -1244,7 +1766,7 @@ class WorkspaceTab(tk.Frame):
         self.btn_build = ttk.Button(act2, text="生成 / 刷新工作区", style="Primary.TButton",
                                     command=self.build, state="disabled")
         self.btn_build.pack(side="left")
-        self.bar = ttk.Progressbar(col2, mode="indeterminate", style="Bar.Horizontal.TProgressbar")
+        self._make_prog(col2)
         self.ws_txt = tk.StringVar(value="尚未生成")
         tk.Label(col2, textvariable=self.ws_txt, bg="#f8fafc", fg=ACCENT, font=("Consolas", 9),
                  anchor="w", justify="left", wraplength=int(640 * app.s),
@@ -1331,8 +1853,7 @@ class WorkspaceTab(tk.Frame):
         self.btn_diff.configure(state="disabled")
         self.btn_write.configure(state="disabled")
         self.app.set_status("正在生成明文工作区…")
-        self.bar.pack(fill="x", pady=(12, 0))
-        self.bar.start(12)
+        self.prog_show("准备中…")
         threading.Thread(target=self._build_work, args=(self.repo, name, self.ws), daemon=True).start()
 
     def _build_work(self, repo, name, ws):
@@ -1349,23 +1870,49 @@ class WorkspaceTab(tk.Frame):
                 shutil.rmtree(ws, ignore_errors=True)
             self.after(0, self.app.log, "仓库 : " + repo)
             self.after(0, self.app.log, "工作区: " + ws)
-            result = stage(repo, ws, on_line=lambda l: self.after(0, self.app.log, l))
+            log = lambda l: self.after(0, self.app.log, l)
+            self.after(0, self.prog_text, "正在探测本机加密环境…")
+            env = probe_env(on_line=log)
+            result = stage(repo, ws, on_line=log, env=env,
+                           on_progress=self.prog_cb("转换"))
             _report_skipped_dirs(self, result)
-            save_mapping(ws, result["items"])       # 回写时靠它还原原始文件名
+
+            # v1.2.1 的严重 bug：工作区模式以前完全没有浏览器校验，
+            # 加密的副本会静默交给 AI，AI 读到的全是乱码。
+            vres = verify_and_rescue(ws, result["items"], env=env, on_line=log,
+                                     on_progress=self.prog_cb("浏览器校验"))
+            if not vres["checked"]:
+                self.after(0, self.app.log,
+                           "提示：浏览器级复核没能执行（没有 Chrome/Edge 或整批超时），"
+                           "本次结果不能算「已确认明文」。")
+            # 自愈可能改了副本名，映射必须在校验之后写
+            save_mapping(ws, result["items"], env)   # 回写时靠它还原原始文件名
             result["repo"] = repo                   # 记下来源仓库：清理时比对必须用它
             with open(manifest, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=1)
 
-            bad, rows = _check_plain(ws, result["items"])
-            data = {"ok": bad == 0, "total": len(rows), "failed": bad,
+            bad, rows = _check_plain(ws, result["items"], env)
+            blocked = vres["blocked"]
+            data = {"ok": (bad == 0 and not blocked and not result["skipped"]
+                           and not vres["unverified"] and vres["checked"]),
+                    "total": len(rows), "failed": bad + len(blocked),
+                    "okCount": len(rows) - bad,
+                    "browserChecked": vres["checked"],
+                    "rescued": vres["rescued"],
                     "skippedCount": len(result["skipped"]),
                     "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
                     "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+                    "blocked": blocked,
+                    "unverified": vres["unverified"],
                     "dest": ws}
+            data["report"] = write_report(ws, data, env)
             for rel, size, why in rows:
                 if why != "OK":
                     self.after(0, self.app.log,
                                "%-40s %8.1fKB  %s" % (rel, (size or 0) / 1024.0, why))
+        except SourceUnreadable as e:
+            self.after(0, self._build_unreadable, str(e), e.detail, e.paths)
+            return
         except Exception as e:
             self.after(0, self._build_fail, f"生成失败：{e}")
             return
@@ -1373,8 +1920,7 @@ class WorkspaceTab(tk.Frame):
 
     def _build_reset(self):
         self.busy = False
-        self.bar.stop()
-        self.bar.pack_forget()
+        self.prog_hide()
         self.btn_build.configure(state="normal")
 
     def _build_fail(self, msg):
@@ -1382,12 +1928,47 @@ class WorkspaceTab(tk.Frame):
         self.app.set_status(msg)
         messagebox.showerror("生成失败", msg)
 
+    def _build_unreadable(self, msg, detail, paths=None):
+        self._build_reset()
+        text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
+                "所以仓库里的源文件读出来还是密文，工作区没有生成。\n\n"
+                "抽样的问题文件：\n%s\n\n"
+                "解决办法：\n"
+                "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
+                "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
+                "  2. 或者让 IT 把这个工具加进加密客户端白名单。" % detail)
+        if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
+            ok, note = delegate_to_python(paths)
+            if ok:
+                self.app.set_status(note)
+                self.after(800, self.app.destroy)
+            else:
+                messagebox.showerror("无法改用 Python", note)
+
     def _build_done(self, data):
         self._build_reset()
         total = data.get("total", 0)
         if not data.get("ok"):
-            self.app.set_status(f"✘ 有 {data.get('failed', 0)} 个文件转换失败，请看日志")
-            messagebox.showwarning("生成未全部通过", "有文件没转成功，先看日志再继续。")
+            skipped = data.get("skipped") or []
+            blocked = data.get("blocked") or []
+            unverified = data.get("unverified") or []
+            rep_path = data.get("report") or ""
+            parts = []
+            if skipped:
+                parts.append("有 %d 个文件被跳过（多半是源文件在本机解不开）：\n%s"
+                             % (len(skipped), _preview([x.get("file", "") for x in skipped])))
+            if blocked:
+                parts.append("有 %d 个文件浏览器读到的不是明文：\n%s"
+                             % (len(blocked), _preview(blocked)))
+            if unverified:
+                parts.append("有 %d 个文件没能用浏览器校验。" % len(unverified))
+            if not data.get("browserChecked"):
+                parts.append("本次没有做浏览器级复核，不能确认工作区里的文件是明文。")
+            self.app.set_status("✘ 工作区未通过校验，先别交给 AI")
+            messagebox.showerror(
+                "生成未全部通过",
+                "\n\n".join(parts)
+                + (("\n\n完整清单见报告：\n%s" % rep_path) if rep_path else ""))
             return
         self.ws = data.get("dest") or self.ws
         self.ws_txt.set(self.ws)
@@ -1566,7 +2147,7 @@ class WorkspaceTab(tk.Frame):
 
     def _diff_work(self):
         try:
-            added, modified, deleted = compute_diff(self.ws, self.repo)
+            added, modified, deleted = compute_diff(self.ws, self.repo, probe_env())
         except Exception as e:
             self.after(0, self._diff_fail, f"比对失败：{e}")
             return
@@ -1619,15 +2200,19 @@ class WorkspaceTab(tk.Frame):
         todo 里是「仓库里的原始相对路径」；工作区那边的文件名可能带 .txt
         （代码类文件不加 .txt 落盘就会被加密），所以要先查映射换成工作区路径。
         """
-        mapping = load_mapping(self.ws)          # 工作区相对路径 -> 仓库相对路径
+        env = probe_env()
+        mapping = load_mapping(self.ws, env)     # 工作区相对路径 -> 仓库相对路径
         reverse = {orig: ws_rel for ws_rel, orig in mapping.items()}
         ok, err = 0, []
         for rel in todo:
             ws_rel = reverse.get(rel, rel)
-            if rel not in reverse and _upload_name(rel) != rel:
-                cand = rel + ".txt"      # 新增的受控扩展名文件在工作区里带 .txt
-                if os.path.isfile(os.path.join(self.ws, cand)):
-                    ws_rel = cand
+            if rel not in reverse and _is_controlled_ext(os.path.splitext(rel)[1], env):
+                # 新增的受控扩展名文件，在工作区里带的是本机安全后缀
+                for suf in _suffix_list(env):
+                    cand = rel + suf
+                    if os.path.isfile(os.path.join(self.ws, cand)):
+                        ws_rel = cand
+                        break
             sp = os.path.join(self.ws, ws_rel)
             tp = os.path.join(self.repo, rel)
             try:
@@ -1666,7 +2251,411 @@ class WorkspaceTab(tk.Frame):
         self.diff_now()          # 回写后自动重新比对，确认干净
 
 
+def bundled_python():
+    """Release 自带的便携 Python（exe / 脚本同级 python\\pythonw.exe）。"""
+    bases = []
+    if getattr(sys, "frozen", False):
+        bases.append(os.path.dirname(os.path.abspath(sys.executable)))
+    try:
+        bases.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    for base in bases:
+        for rel in ("python\\pythonw.exe", "python\\python.exe"):
+            p = os.path.join(base, rel)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _python_candidates():
+    """按优先级列出能跑本脚本的 Python（都要求带 tkinter）。"""
+    import glob
+    cands = []
+    me = os.path.realpath(sys.executable) if getattr(sys, "frozen", False) else ""
+
+    def add(p):
+        if p and p not in cands and os.path.isfile(p):
+            if not (me and os.path.realpath(p) == me):
+                cands.append(p)
+
+    for name in ("pythonw.exe", "python.exe", "py.exe"):
+        try:
+            add(shutil.which(name))
+        except Exception:
+            pass
+    for root in (os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""),
+                 os.environ.get("ProgramW6432", "")):
+        if not root:
+            continue
+        for pat in ("Programs\\Python\\Python3*\\pythonw.exe", "Python3*\\pythonw.exe",
+                    "Programs\\Python\\Python3*\\python.exe", "Python3*\\python.exe"):
+            try:
+                for p in sorted(glob.glob(os.path.join(root, pat)), reverse=True):
+                    add(p)
+            except Exception:
+                pass
+    add(bundled_python())
+
+    ok = []
+    for c in cands:
+        try:
+            out = subprocess.run([c, "-c", "import tkinter"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 creationflags=CREATE_NO_WINDOW, timeout=30)
+            if out.returncode == 0:
+                ok.append(c)
+        except Exception:
+            continue
+    return ok
+
+
+def _python_can_read(py, path):
+    """这个 Python 能不能把 path 读成明文（= 它在加密客户端白名单里）。"""
+    code = ("import sys;d=open(sys.argv[1],'rb').read(16);"
+            "sys.stdout.write('CIPHER' if d.startswith(%r) else 'PLAIN')" % (TSD_HEADER,))
+    try:
+        out = subprocess.run([_console_variant(py), "-c", code, path], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                             timeout=60)
+        return out.stdout.strip() == b"PLAIN"
+    except Exception:
+        return False
+
+
+def _console_variant(py):
+    """要拿子进程输出时用 python.exe（pythonw.exe 没有控制台）。"""
+    if os.path.basename(py).lower() == "pythonw.exe":
+        alt = os.path.join(os.path.dirname(py), "python.exe")
+        if os.path.isfile(alt):
+            return alt
+    return py
+
+
+def find_python():
+    c = _python_candidates()
+    return c[0] if c else None
+
+
+def _self_source():
+    """取回本脚本源码（给「改用 Python 重新启动」用）。
+
+    冻结出来的 exe 里没有源文件，所以打包时把源码 base64 塞进 enc_dlp_self 模块；
+    实在没有就退回 _MEIPASS 里的副本。读出来若是密文则视为取不到。
+    """
+    if not getattr(sys, "frozen", False):
+        try:
+            with open(os.path.abspath(__file__), "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+    try:
+        import enc_dlp_self
+        return base64.b64decode(enc_dlp_self.SRC_B64)
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(sys._MEIPASS, "stage-gui.pyw"), "rb") as fh:
+            data = fh.read()
+        return None if data.startswith(TSD_HEADER) else data
+    except Exception:
+        return None
+
+
+def _delegate_plan(paths=None, child_args=None):
+    """挑一个「真能解密」的 Python 并写出脚本副本，返回 (ok, 说明, 命令行)。
+
+    为什么需要实测：加密客户端的白名单是按进程算的，机器上可能同时存在
+    能解密和不能解密的 Python。挑错只会让「改用 Python」变成又一次失败。
+    """
+    if "--delegated" in sys.argv:
+        return False, ("当前已经是用 Python 启动的，但源文件还是读不出明文 —— "
+                       "说明这台电脑的加密客户端连 python.exe 也没放行。\n"
+                       "请点右上角「环境诊断」，把生成的报告发给 IT，"
+                       "让 IT 把这个工具加进白名单。"), None
+    cands = _python_candidates()
+    if not cands:
+        return False, ("没有找到可用的 Python（pythonw.exe / python.exe）。\n"
+                       "Release 包自带 python\\pythonw.exe —— 请确认整个压缩包都解压了，"
+                       "不要只把 exe 单独拖出来。\n"
+                       "仍然不行的话，请让 IT 把这个 exe 加进加密客户端白名单。"), None
+    probe = None
+    for p in (paths or []):
+        if p and os.path.isfile(p):
+            probe = p
+            break
+    py = None
+    if probe:
+        for c in cands:
+            if _python_can_read(c, probe):
+                py = c
+                break
+        if not py:
+            return False, ("找到 %d 个 Python，但没有一个能把这个文件读成明文：\n%s\n\n"
+                           "说明这台电脑的加密客户端没有放行 python.exe。\n"
+                           "请点右上角「环境诊断」，把报告发给 IT 处理。"
+                           % (len(cands), probe)), None
+    else:
+        py = cands[0]
+    src = _self_source()
+    if not src:
+        return False, "无法从 exe 里取回脚本源码。", None
+    env = probe_env()
+    out_dir = os.path.join(TEMP, "encdlp-bridge-self")
+    out = os.path.join(out_dir, "stage-gui" + (env.get("safe_suffix") or ".txt"))
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(out, "wb") as fh:
+            fh.write(src)
+        with open(out, "rb") as fh:
+            if fh.read(len(TSD_HEADER)) == TSD_HEADER:
+                return False, "写出的脚本副本被加密了（这个后缀在这台机器上也受控）。", None
+    except OSError as exc:
+        return False, "写出脚本副本失败：%s" % exc, None
+    if child_args:
+        py = _console_variant(py)
+    cmd = [py, out, "--delegated"] + list(child_args or [])
+    note = "已改用 %s 重新启动工具（原窗口会关闭）。" % py
+    if probe:
+        note += "\n（已实测它能读成明文：%s）" % os.path.basename(probe)
+    return True, note, cmd
+
+
+def delegate_to_python(paths=None, child_args=None):
+    """exe 没被加密客户端放行时，用本机 python 重新拉起同一个工具。
+
+    为什么可行：加密客户端的白名单里通常有 python.exe（开发工具），而打包出来的
+    exe 是个陌生进程，读加密文件只能拿到密文 —— 这正是工程师电脑上
+    「.cpp/.py 全丢、.hpp 没事」的原因。
+    返回 (是否成功, 说明)。
+    """
+    ok, note, cmd = _delegate_plan(paths, child_args)
+    if not ok:
+        return False, note
+    try:
+        subprocess.Popen(cmd, close_fds=True)
+    except Exception as exc:
+        return False, "用 Python 启动失败：%s" % exc
+    return True, note
+
+
+def run_pipeline(src, dest, src_file=None, on_line=None, on_progress=None, env=None):
+    """无界面跑完整流程：转换 → 浏览器全量校验/自愈 → 落盘校验 → 报告。
+
+    界面两个页签走的是同一套函数；这里给命令行（--convert）和自动化测试用。
+    返回 (data, result, vres, rows)。
+    """
+    env = env or probe_env(on_line=on_line)
+    if src_file:
+        result = stage_one(src_file, dest, on_line=on_line, env=env)
+    else:
+        result = stage(src, dest, on_line=on_line, env=env, on_progress=on_progress)
+    if not result["items"] and not result["skipped"]:
+        raise RuntimeError("这个目录里没有可转换的文件（依赖/缓存目录会被跳过）")
+    vres = verify_and_rescue(dest, result["items"], env=env, on_line=on_line,
+                             on_progress=on_progress)
+    bad, rows = _check_plain(dest, result["items"], env)
+    blocked = vres["blocked"]
+    total_bad = bad + len(blocked)
+    data = {"ok": (total_bad == 0 and not result["skipped"]
+                   and not vres["unverified"] and vres["checked"]),
+            "total": len(rows),
+            "failed": total_bad,
+            "bad": bad,
+            "okCount": len(rows) - bad,
+            "browserChecked": vres["checked"],
+            "rescued": vres["rescued"],
+            "skippedCount": len(result["skipped"]),
+            "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0, "ok": w == "OK", "why": w}
+                      for r, s, w in rows],
+            "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
+            "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+            "blocked": blocked,
+            "unverified": vres["unverified"],
+            "dest": dest}
+    data["report"] = write_report(dest, data, env)
+    return data, result, vres, rows
+
+
+def _cli_convert(src, dst):
+    """--convert <源目录> <目标目录>：无界面跑完整流程，结果写进诊断文件。"""
+    src = os.path.abspath(src)
+    dst = os.path.abspath(dst)
+    env = probe_env()
+    lines = ["明文中转工具 v%s 转换" % VERSION,
+             "源  : %s" % src,
+             "目标: %s" % dst,
+             env_text(env)]
+    last = [0]
+
+    def prog(done, total):
+        if total and (done == total or done - last[0] >= max(1, total // 20)):
+            last[0] = done
+            lines.append("进度 %d/%d" % (done, total))
+
+    try:
+        if os.path.isdir(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        os.makedirs(dst, exist_ok=True)
+        data, result, vres, rows = run_pipeline(src, dst, on_line=lines.append,
+                                                on_progress=prog, env=env)
+    except SourceUnreadable as e:
+        lines.append("源文件解不开：%s" % e.detail)
+        lines.append("问题文件：%s" % "、".join((e.paths or [])[:5]))
+        if "--delegated" in sys.argv:
+            lines.append("已经换过一次 Python 了仍然解不开：说明这台电脑的加密客户端"
+                         "连 python.exe 也没放行。请点右上角「环境诊断」，把报告发给 IT。")
+            _cli_dump(lines, "明文中转工具-转换", env)
+            return 3
+        ok, note, cmd = _delegate_plan(e.paths, ["--convert", src, dst])
+        lines.append(note)
+        if not ok:
+            _cli_dump(lines, "明文中转工具-转换", env)
+            return 3
+        lines.append("命令：%s" % " ".join(cmd))
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                               timeout=3600)
+            lines.append("子进程退出码：%s" % r.returncode)
+            lines.append("---- 子进程输出 ----")
+            lines.extend((r.stdout or "").splitlines()[-40:])
+            if r.stderr:
+                lines.append("---- stderr ----")
+                lines.extend((r.stderr or "").splitlines()[-15:])
+            _cli_dump(lines, "明文中转工具-转换", env)
+            return r.returncode
+        except Exception as exc:
+            lines.append("改用 Python 失败：%r" % (exc,))
+            _cli_dump(lines, "明文中转工具-转换", env)
+            return 1
+    except Exception as e:
+        lines.append("转换失败：%r" % (e,))
+        _cli_dump(lines, "明文中转工具-转换", env)
+        return 1
+    lines.append("完成：%d 个明文，%d 个跳过，%d 个失败，%d 个未校验"
+                 % (data["okCount"], data["skippedCount"], data["failed"],
+                    len(data["unverified"])))
+    lines.append("浏览器校验：%s" % ("已执行" if data["browserChecked"] else "未执行"))
+    lines.append("报告：%s" % (data.get("report") or "-"))
+    lines.append("结论：%s" % ("全部明文，可以用" if data["ok"] else "未全部通过，别上传"))
+    _cli_dump(lines, "明文中转工具-转换", env)
+    return 0 if data["ok"] else 4
+
+
+def _cli_delegate(targets):
+    """--delegate <文件…>：实测哪个 Python 能解密，再用它跑一次 --selftest（自动化测试用）。"""
+    lines = ["明文中转工具 v%s 改用 Python" % VERSION,
+             "frozen：%s" % bool(getattr(sys, "frozen", False)),
+             "候选 Python：%s" % ("、".join(_python_candidates()) or "无")]
+    ok, note, cmd = _delegate_plan(targets, ["--selftest"])
+    lines.append(note)
+    if ok:
+        lines.append("命令：%s" % " ".join(cmd))
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                               timeout=300)
+            lines.append("子进程退出码：%s" % r.returncode)
+            lines.append("---- 子进程输出 ----")
+            lines.extend((r.stdout or "").splitlines()[-40:])
+            if r.stderr:
+                lines.append("---- stderr ----")
+                lines.extend((r.stderr or "").splitlines()[-15:])
+            ok = r.returncode == 0
+        except Exception as exc:
+            lines.append("子进程运行失败：%r" % (exc,))
+            ok = False
+    _cli_dump(lines, "明文中转工具-改用Python", probe_env())
+    return 0 if ok else 5
+
+
+def _cli_tag(b):
+    if b is None:
+        return "MISSING"
+    return "CIPHERTEXT" if b.startswith(TSD_HEADER) else "PLAIN"
+
+
+def _cli_dump(lines, base="明文中转工具-诊断", env=None):
+    """把诊断结果落成文件；窗口版 exe 没有控制台，再弹个窗告诉用户文件在哪。"""
+    path = os.path.join(TEMP, _helper_name(base, env))
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError as exc:
+        path = ""
+        lines.append("write failed: %s" % exc)
+    for ln in lines:
+        try:
+            print(ln)
+        except Exception:
+            pass
+    if getattr(sys, "frozen", False) and "--quiet" not in sys.argv:
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None, "\n".join(lines[:40]) + ("\n\n已写入：\n%s" % path if path else ""),
+                "明文中转工具 · 诊断", 0x40)
+        except Exception:
+            pass
+    return path
+
+
+def _cli_probe(targets):
+    """--probe <文件或目录…>：打印 python 视角与浏览器视角的文件头（纯 ASCII 标签）。"""
+    files = []
+    for t in targets:
+        if os.path.isdir(t):
+            files.extend(list(_iter_files(t))[:20])
+        elif os.path.isfile(t):
+            files.append(t)
+    if not files:
+        print("no files")
+        return 1
+    heads = _browser_heads(files, wait_seconds=60)
+    lines = ["browser: %s" % ("ok" if heads else "unavailable")]
+    for p in files:
+        try:
+            with open(_lp(p), "rb") as fh:
+                py = fh.read(16)
+        except OSError as exc:
+            py = None
+            lines.append("PYERR %s %s" % (p, exc))
+        lines.append("FILE %s" % p)
+        lines.append("  PY      %s  %s" % (py.hex() if py else "-", _cli_tag(py)))
+        bh = heads.get(p)
+        lines.append("  BROWSER %s  %s" % (bh.hex() if bh else "-", _cli_tag(bh)))
+    _cli_dump(lines, "明文中转工具-probe", probe_env())
+    return 0
+
+
+def _cli_diag():
+    """--diag：把环境探测结果写进 %TEMP% 下的诊断文件，方便远程排查。"""
+    env = probe_env(force=True)
+    lines = ["明文中转工具 v%s 诊断" % VERSION,
+             "时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+             "frozen：%s" % bool(getattr(sys, "frozen", False)),
+             "executable：%s" % sys.executable,
+             "browser：%s" % (_find_chrome() or "未找到"),
+             env_text(env),
+             "controlled：%s" % (env.get("controlled") or "未探测"),
+             "safe_suffix：%s" % env.get("safe_suffix"),
+             "python：%s" % (find_python() or "未找到")]
+    _cli_dump(lines, "明文中转工具-诊断", env)
+    return 0
+
+
 if __name__ == "__main__":
+    if "--convert" in sys.argv:
+        _i = sys.argv.index("--convert")
+        _a = sys.argv[_i + 1:_i + 3]
+        if len(_a) < 2:
+            print("usage: --convert <源目录> <目标目录>")
+            raise SystemExit(2)
+        raise SystemExit(_cli_convert(_a[0], _a[1]))
+    if "--delegate" in sys.argv:
+        raise SystemExit(_cli_delegate(sys.argv[sys.argv.index("--delegate") + 1:]))
+    if "--probe" in sys.argv:
+        raise SystemExit(_cli_probe(sys.argv[sys.argv.index("--probe") + 1:]))
+    if "--diag" in sys.argv:
+        raise SystemExit(_cli_diag())
     if "--selftest" in sys.argv:
         print("版本     :", VERSION)
         print("工具目录 :", TOOLS)
