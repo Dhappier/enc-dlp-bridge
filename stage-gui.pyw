@@ -39,15 +39,65 @@ import subprocess
 import sys
 import tempfile
 import threading
-import tkinter as tk
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from tkinter import filedialog, messagebox, ttk
+
+VERSION = "1.2.1"
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except Exception as _exc:       # 精简版 Python 常常没带 tcl/tk，双击后不能静默退出
+    _msg = ("启动失败：无法加载图形界面（tkinter）。\n\n"
+            "请安装官方 Python 3.8+（安装时勾选 tcl/tk 与 Add python.exe to PATH），"
+            "或换一台装了完整 Python 的电脑。\n\n"
+            "系统返回：" + repr(_exc))
+    try:
+        ctypes.windll.user32.MessageBoxW(None, _msg, "明文中转工具 · 启动失败", 0x10)
+    except Exception:
+        sys.stderr.write(_msg + "\n")
+    raise SystemExit(1)
+
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 TEMP = os.environ.get("TEMP", tempfile.gettempdir())
 UPLOAD_ROOT = os.path.join(TEMP, "上传中转")
 WORK_ROOT = os.path.join(TEMP, "明文工作区")
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+CRASH_LOG = os.path.join(TEMP, "明文中转工具-crash.log")
+
+
+def _show_fatal(text):
+    """主循环之外的致命错误也要让人看得见：先试 Tk，再退回 Win32 弹窗。"""
+    try:
+        import tkinter as _tk
+        from tkinter import messagebox as _mb
+        _r = _tk.Tk()
+        _r.withdraw()
+        _mb.showerror("明文中转工具", text)
+        _r.destroy()
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, "明文中转工具", 0x10)
+    except Exception:
+        try:
+            sys.stderr.write(text + "\n")
+        except Exception:
+            pass
+
+
+def _crash(where):
+    """把未捕获异常写进 %TEMP% 下的日志（UTF-8），返回 traceback 文本。"""
+    import time
+    import traceback
+    tb = traceback.format_exc()
+    try:
+        with open(CRASH_LOG, "a", encoding="utf-8") as fh:
+            fh.write("%s  %s\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), where, tb))
+    except Exception:
+        pass
+    return tb
 
 SKIP_DIRS = {".git", ".svn", ".hg", ".idea", ".vs", "__pycache__", "node_modules",
              ".venv", "venv", "env", ".mypy_cache", ".pytest_cache", "dist", "build",
@@ -716,7 +766,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         _clean_stale_cache()
-        self.title("明文中转工具")
+        self.title("明文中转工具 v" + VERSION)
         try:
             dpi = self.winfo_fpixels("1i")
             self.tk.call("tk", "scaling", dpi / 72.0)
@@ -1618,6 +1668,7 @@ class WorkspaceTab(tk.Frame):
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
+        print("版本     :", VERSION)
         print("工具目录 :", TOOLS)
         print("中转目录 :", UPLOAD_ROOT)
         print("工作区   :", WORK_ROOT)
@@ -1637,4 +1688,11 @@ if __name__ == "__main__":
         except OSError:
             pass
         raise SystemExit(0)
-    App().mainloop()
+    try:
+        App().mainloop()
+    except SystemExit:
+        raise
+    except BaseException:
+        _tb = _crash("mainloop")
+        _show_fatal("程序异常退出。\n\n" + _tb[-2000:] + "\n\n日志：" + CRASH_LOG)
+        raise SystemExit(1)

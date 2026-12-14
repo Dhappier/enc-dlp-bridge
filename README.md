@@ -27,7 +27,8 @@
 
 任选一种：
 
-1. **双击 `启动明文中转工具.cmd`** —— 会自动找 `pythonw` 或 `python`
+1. **双击 `启动明文中转工具.cmd`** —— 自动找 `pyw` / `pythonw` / `py` / `python`；
+   找不到 Python 时窗口会停住，用英文告诉你去装哪个
 2. 命令行：`pythonw stage-gui.pyw`
 3. 自检（确认环境正常）：
    ```powershell
@@ -37,8 +38,12 @@
 
 ### 没有装 Python 怎么办
 
-到 [python.org](https://www.python.org/downloads/windows/) 下载安装包，安装时**勾选 "Add Python to PATH"**。
-装完重新双击 `启动明文中转工具.cmd`。
+到 [python.org](https://www.python.org/downloads/windows/) 下载安装包，安装时**勾选 "Add python.exe to PATH"**
+和 **"tcl/tk and IDLE"**（少了 tkinter 会弹出"启动失败：无法加载图形界面"）。
+装完关掉 cmd 窗口，重新双击 `启动明文中转工具.cmd`。
+
+> 启动器的所有提示都是英文，因为不同电脑的 cmd 代码页不一样，中文提示会变成乱码、
+> 把真正的错误盖住。GUI 本身是中文的。
 
 ---
 
@@ -130,6 +135,20 @@ python 读源文件（白名单 → 明文）
 ---
 
 ## 更新日志
+
+### v1.2.1
+
+**修复**
+- 换了一台电脑双击 `启动明文中转工具.cmd` 时报乱码、看不到真实错误：
+  启动器文案改为纯 ASCII（不再受 cmd 代码页影响），找不到 Python 时窗口会停住并给出英文指引
+- 启动失败不再是"窗口一闪而过"：`stage-gui.pyw` 加了顶层异常兜底，
+  会弹窗显示原因，并把完整堆栈写进 `%TEMP%\明文中转工具-crash.log`
+- 精简版 Python 缺 `tkinter` 时，弹窗明确提示安装时勾选 "tcl/tk and IDLE"
+
+**改进**
+- 窗口标题带版本号（`明文中转工具 v1.2.1`），一眼确认打开的是哪个版本
+- 启动器依次尝试 `pyw` / `pythonw` / `py` / `python`，并记录所选解释器到
+  `%TEMP%\enc-dlp-bridge-launcher.log`，便于远程排查
 
 ### v1.2.0
 
