@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  enc-dlp-bridge console converter v1.3.2
+rem  enc-dlp-bridge console converter v1.3.3
 rem  ASCII only on purpose (see launcher notes).
 rem  Runs the conversion without any GUI, so it also works on
 rem  machines where tkinter is missing or broken.
@@ -52,6 +52,14 @@ echo.
 "%PYC%" "stage-gui.pyw" --convert "%SRC%" "%DST%"
 set "RC=%ERRORLEVEL%"
 echo.
+if "%RC%"=="2" (
+  echo [PARTIAL] Some files were skipped. See the report and the skipped list.
+  echo           The copy is INCOMPLETE - re-run with the bundled Python,
+  echo           or ask IT to whitelist this tool.
+  echo.
+  pause
+  exit /b 2
+)
 if not "%RC%"=="0" (
   echo [FAILED] exit code %RC%
   echo.

@@ -30,6 +30,7 @@
     1 秒左右完成，且耗时与文件数量基本无关。
 """
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -44,7 +45,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 # tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
 # --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
@@ -141,6 +142,9 @@ SKIP_DIRS = {".git", ".svn", ".hg", ".idea", ".vs", "__pycache__", "node_modules
 # 24564 个第三方头文件 / 374MB，占整个仓库文件数的 97%。）
 SKIP_PREFIX = ("build-", "build_")
 
+# v1.3.3：--all 打开时连依赖目录一起转换（默认关闭，只在明确要完整副本时用）。
+INCLUDE_BUILD_DIRS = False
+
 # FILE_ATTRIBUTE_REPARSE_POINT：junction / 符号链接目录
 REPARSE = 0x400
 
@@ -170,7 +174,9 @@ def _prune(root, names, skip=SKIP_DIRS, tally=None):
     for d in names:
         full = os.path.join(root, d)
         low = d.lower()
-        if low in skip or low.startswith(SKIP_PREFIX) or _is_reparse(full):
+        skip_here = ((low in skip or low.startswith(SKIP_PREFIX))
+                     and not INCLUDE_BUILD_DIRS)
+        if skip_here or _is_reparse(full):
             if tally is not None:
                 tally.append(full)
             continue
@@ -402,12 +408,15 @@ class SourceUnreadable(Exception):
         self.paths = paths
 
 
-def preflight_sources(paths, env=None, on_line=None, limit=12):
+def preflight_sources(paths, env=None, on_line=None, limit=24):
     """转换前抽样确认「本进程读得到明文」。
 
-    只要有一个源文件读出来还带密文头，就说明当前进程不在加密客户端的白名单里
-    （最常见的原因：用的是打包出来的 exe）。继续转换只会得到一堆缺文件或密文，
-    所以必须立刻停下，绝不能「看起来成功」。
+    判据（v1.3.3 起分两档，不再一票否决整批）：
+      · 抽样里的受控扩展名（.py/.cpp/.h …）**一个都读不出来** —— 说明当前进程
+        根本不在加密客户端白名单里，整批转换必然是残缺的，立即中止；
+      · 只有个别文件读不到 —— 只跳过这几个，其余照常转换，报告里写清原因。
+    旧行为（任何一个坏就整批中止）会让「一个被独占的文件」毁掉整个目录的转换，
+    用户看到的就是「只转换了一部分、和没用一样」。
 
     返回 (ok, 详情文本, 出问题的源文件列表)。
     """
@@ -415,7 +424,8 @@ def preflight_sources(paths, env=None, on_line=None, limit=12):
     pri, rest = [], []
     for p in paths:
         (pri if _is_controlled_ext(os.path.splitext(p)[1], env) else rest).append(p)
-    sample = (pri[:8] + rest[:4])[:limit]
+    sample = (pri[:16] + rest[:8])[:limit]
+    pri_set = set(pri)
     bad = []
     for p in sample:
         try:
@@ -426,12 +436,26 @@ def preflight_sources(paths, env=None, on_line=None, limit=12):
             continue
         if head == TSD_HEADER:
             bad.append((p, "读到的是密文"))
-    if bad:
-        detail = "\n".join("  %s — %s" % (os.path.basename(p), why) for p, why in bad[:8])
-        return False, detail, [p for p, _ in bad]
+    detail = "\n".join("  %s — %s" % (os.path.basename(p), why) for p, why in bad[:8])
+    bad_paths = [p for p, _ in bad]
+    if not bad:
+        if on_line:
+            on_line("预检通过：抽样 %d 个源文件都能读到明文" % len(sample))
+        return True, "", []
+
+    bad_set = set(bad_paths)
+    pri_sample = [p for p in sample if p in pri_set]
+    readable_pri = [p for p in pri_sample if p not in bad_set]
+    if pri_sample and not readable_pri:
+        # 受控样本全灭：当前进程读不了密文，一定要整批停下换 Python
+        return False, detail, bad_paths
+
     if on_line:
-        on_line("预检通过：抽样 %d 个源文件都能读到明文" % len(sample))
-    return True, "", []
+        on_line("预检：抽样 %d 个，其中 %d 个读不到明文 —— 只跳过这些文件，"
+                "其余照常转换" % (len(sample), len(bad)))
+        for line in detail.splitlines():
+            on_line("  " + line.strip())
+    return True, detail, bad_paths
 
 
 def is_encrypted(path):
@@ -869,7 +893,18 @@ def _unique_name(name, used):
         i += 1
 
 
-def _materialize(src_file, final, on_line=None):
+# 杀毒软件 / 搜索索引 / 加密驱动会短暂独占刚写完的文件，
+# 这类错误重试一两次就过去了；真正的权限问题重试也没用。
+TRANSIENT_WINERR = (5, 32, 33, 145)
+
+
+def _is_transient_io(exc):
+    if getattr(exc, "winerror", None) in TRANSIENT_WINERR:
+        return True
+    return getattr(exc, "errno", None) in (errno.EACCES, errno.EBUSY, errno.EAGAIN)
+
+
+def _materialize(src_file, final, on_line=None, tries=3):
     """把 src_file 读成明文写到 final，返回 (最终路径, 大小, sha256, 源文件头 hex)。
 
     读源（驱动对 python 透明解密）-> 写 <final>.bin（不受控扩展名）
@@ -877,37 +912,60 @@ def _materialize(src_file, final, on_line=None):
 
     注意：这里的文件头检查只能证明「python 看到的」是明文，
     真正的明文判定要等 _browser_verify（浏览器视角）。
+
+    v1.3.3：目标文件被独占（WinError 32/33/5/145）时退避重试，
+    不再因为「杀毒软件正在扫这个文件」就整份丢掉。
     """
-    os.makedirs(_lp(os.path.dirname(final)), exist_ok=True)
-    tmp = final + ".bin"
-    digest = hashlib.sha256()
-    size = 0
-    with open(_lp(src_file), "rb") as fi, open(_lp(tmp), "wb") as fo:
-        first = fi.read(len(TSD_HEADER))
-        if first == TSD_HEADER:
-            # 源文件本身在本机解不开，别浪费时间拷贝整份
-            fo.close()
-            os.remove(_lp(tmp))
-            raise OSError("源文件在本机不可解密（读取到的仍是密文）")
-        fo.write(first)
-        digest.update(first)
-        size += len(first)
-        while True:
-            chunk = fi.read(CHUNK)
-            if not chunk:
-                break
-            fo.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
+    def _copy_once():
+        os.makedirs(_lp(os.path.dirname(final)), exist_ok=True)
+        tmp = final + ".bin"
+        digest = hashlib.sha256()
+        size = 0
+        with open(_lp(src_file), "rb") as fi, open(_lp(tmp), "wb") as fo:
+            first = fi.read(len(TSD_HEADER))
+            if first == TSD_HEADER:
+                # 源文件本身在本机解不开，别浪费时间拷贝整份
+                fo.close()
+                try:
+                    os.remove(_lp(tmp))
+                except OSError:
+                    pass
+                raise OSError("源文件在本机不可解密（读取到的仍是密文）")
+            fo.write(first)
+            digest.update(first)
+            size += len(first)
+            while True:
+                chunk = fi.read(CHUNK)
+                if not chunk:
+                    break
+                fo.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
 
-    if is_encrypted(tmp):
-        os.remove(_lp(tmp))
-        raise OSError("中间副本仍被加密，转换未生效")
+        if is_encrypted(tmp):
+            try:
+                os.remove(_lp(tmp))
+            except OSError:
+                pass
+            raise OSError("中间副本仍被加密，转换未生效")
 
-    if os.path.exists(_lp(final)):
-        os.remove(_lp(final))
-    os.replace(_lp(tmp), _lp(final))
-    return final, size, digest.hexdigest(), first.hex()
+        if os.path.exists(_lp(final)):
+            os.remove(_lp(final))
+        os.replace(_lp(tmp), _lp(final))
+        return final, size, digest.hexdigest(), first.hex()
+
+    last = None
+    for attempt in range(max(1, tries)):
+        try:
+            return _copy_once()
+        except OSError as exc:
+            last = exc
+            if attempt + 1 >= tries or not _is_transient_io(exc):
+                raise
+            time.sleep(0.35 * (attempt + 1))
+            if on_line:
+                on_line("重试 %s（%s）" % (os.path.basename(src_file), exc))
+    raise last
 
 
 def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
@@ -937,16 +995,26 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
     skipped_dirs = []
     paths = list(_iter_files(src, tally=skipped_dirs))
 
+    # 预检：受控扩展名一个都读不出来 = 当前进程没被放行，整批中止；
+    # 只是个别文件读不到 = 只跳过这些，其余照常转换（v1.3.3）。
+    preskip = {}
     if preflight and paths:
         ok, detail, bad_paths = preflight_sources(paths, env, on_line)
         if not ok:
             raise SourceUnreadable(detail, bad_paths)
+        preskip = {p: "源文件在本机不可解密（预检读到密文）" for p in bad_paths}
 
     # 先单线程定好目标名，保证 _unique_name 的结果稳定可复现
     used = set()
     plan = []
+    pre_rows = []
     for path in paths:
         rel = os.path.relpath(path, src)
+        if path in preskip:
+            pre_rows.append({"file": rel, "src": path, "error": preskip[path]})
+            if on_line:
+                on_line("跳过 %s：%s" % (rel, preskip[path]))
+            continue
         plan.append((path, rel, os.path.join(dst, _unique_name(_upload_name(rel, env), used))))
 
     def _one(job):
@@ -970,7 +1038,7 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
             if on_progress:
                 on_progress(done, total)
 
-    items, skipped = [], []
+    items, skipped = [], list(pre_rows)
     n_ok = 0
     for item, err in results:
         if err:
@@ -1379,8 +1447,34 @@ def write_report(dest, data, env=None):
         "  跳过（源文件解不开等）：%d" % len(skipped),
         "  浏览器仍读不到明文：%d" % len(blocked),
         "  未能校验：%d" % len(unverified),
+        "  合计发现文件：%d" % (data.get("okCount", 0) + len(skipped)),
         "",
     ]
+
+    full = None
+    if skipped:
+        why = {}
+        for r in skipped:
+            k = (r.get("error") if isinstance(r, dict) else str(r)) or "未知"
+            why[k] = why.get(k, 0) + 1
+        lines.append("【跳过原因汇总】")
+        for k, n in sorted(why.items(), key=lambda kv: -kv[1]):
+            lines.append("  %d 个 — %s" % (n, k))
+        lines.append("")
+        # 报告里只放前 200 条，完整清单单独落一份，保证用户能逐个人工补
+        full = os.path.join(dest, _helper_name("_跳过清单", env))
+        try:
+            with open(_lp(full), "w", encoding="utf-8") as fh:
+                fh.write("以下 %d 个文件没有转出明文（v%s）\n" % (len(skipped), VERSION))
+                fh.write("处理办法：改用能解密的 Python 重跑，或让 IT 放行本工具\n\n")
+                for r in skipped:
+                    if isinstance(r, dict):
+                        fh.write("%s\t%s\n" % (r.get("file", ""), r.get("error", "")))
+                    else:
+                        fh.write("%s\n" % r)
+        except OSError:
+            full = None
+
     for title, rows in (("跳过的文件", skipped), ("仍不是明文的文件", blocked),
                         ("未能校验的文件", unverified)):
         if not rows:
@@ -1392,10 +1486,20 @@ def write_report(dest, data, env=None):
             else:
                 lines.append("  %s" % r)
         if len(rows) > 200:
-            lines.append("  …… 其余 %d 个略" % (len(rows) - 200))
+            lines.append("  …… 其余 %d 个略（完整清单见 %s）"
+                         % (len(rows) - 200, full or "报告同目录"))
         lines.append("")
-    lines.append("结论：" + ("全部文件均为明文，可以放心上传 / 交给 AI。"
-                            if data.get("ok") else "存在异常，这份副本请勿使用。"))
+
+    if data.get("ok"):
+        verdict = "全部文件均为明文，可以放心上传 / 交给 AI。"
+    elif data.get("okCount"):
+        verdict = ("部分完成：有 %d 个文件没转出来，这份副本不完整，别当完整仓库用。"
+                   "处理办法：改用能解密的 Python 重跑（见跳过清单），"
+                   "或让 IT 把本工具加进白名单。" % len(skipped))
+    else:
+        verdict = ("一个文件都没转出来：当前程序读不了加密文件，"
+                   "请改用能解密的 Python 重跑（双击「启动明文中转工具.cmd」）。")
+    lines.append("结论：" + verdict)
     try:
         with open(_lp(path), "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -2832,9 +2936,41 @@ def _cli_convert(src, dst):
                  % ("已执行" if data["browserChecked"] else "未执行",
                     "、".join(data.get("readers") or _LAST_READERS or []) or "-"))
     lines.append("报告：%s" % (data.get("report") or "-"))
-    lines.append("结论：%s" % ("全部明文，可以用" if data["ok"] else "未全部通过，别上传"))
+    if data["ok"]:
+        lines.append("结论：全部明文，可以用")
+    elif data["okCount"]:
+        lines.append("结论：部分完成 —— 有 %d 个文件没转出来，别当完整仓库用"
+                     "（完整清单见报告同目录的「_跳过清单.txt」）"
+                     % data.get("skippedCount", 0))
+    else:
+        lines.append("结论：一个文件都没转出来 —— 当前程序读不了加密文件，"
+                     "改用能解密的 Python 再跑一次（双击「启动明文中转工具.cmd」）")
     _cli_dump(lines, "明文中转工具-转换", env)
-    return 0 if data["ok"] else 4
+    if data["ok"]:
+        return 0
+    if data["okCount"]:
+        return 2          # 部分完成：有产物但缺文件
+    return 4              # 一个都没转出来
+
+
+def _cli_list_skip(base):
+    """--list-skip <目录>：只统计不动文件，先看清会跳掉哪些目录、还剩多少文件。"""
+    base = os.path.abspath(base)
+    if not os.path.isdir(base):
+        print("目录不存在：%s" % base)
+        return 2
+    skipped = []
+    files = 0
+    for _ in _iter_files(base, tally=skipped):
+        files += 1
+    print("目录      : %s" % base)
+    print("会计入转换: %d 个文件" % files)
+    print("被跳过目录: %d 个" % len(skipped))
+    for p in skipped[:200]:
+        print("  %s" % p)
+    if len(skipped) > 200:
+        print("  …… 其余 %d 个略" % (len(skipped) - 200))
+    return 0
 
 
 def _cli_delegate(targets):
@@ -2968,6 +3104,16 @@ def _cli_diag():
 
 
 if __name__ == "__main__":
+    if "--all" in sys.argv:
+        # 明确要「完整副本」时连 build-/node_modules 一起转（默认仍然跳过）
+        INCLUDE_BUILD_DIRS = True
+    if "--list-skip" in sys.argv:
+        _i = sys.argv.index("--list-skip")
+        _a = sys.argv[_i + 1:_i + 2]
+        if not _a:
+            print("usage: --list-skip <目录>")
+            raise SystemExit(2)
+        raise SystemExit(_cli_list_skip(_a[0]))
     if "--head" in sys.argv:
         _i = sys.argv.index("--head")
         _a = sys.argv[_i + 1:_i + 3]
@@ -2979,7 +3125,7 @@ if __name__ == "__main__":
         _i = sys.argv.index("--convert")
         _a = sys.argv[_i + 1:_i + 3]
         if len(_a) < 2:
-            print("usage: --convert <源目录> <目标目录>")
+            print("usage: --convert <源目录> <目标目录> [--all]")
             raise SystemExit(2)
         raise SystemExit(_cli_convert(_a[0], _a[1]))
     if "--delegate" in sys.argv:
