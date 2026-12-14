@@ -45,7 +45,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 # tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
 # --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
@@ -465,6 +465,83 @@ def is_encrypted(path):
             return fh.read(len(TSD_HEADER)) == TSD_HEADER
     except OSError:
         return False
+
+
+# ---------------- 拦截点分类（v1.3.4） ----------------
+# 用户的原话是「没全部转换要显示出为什么不成功，哪里被拦截了」。所以每个跳过的文件
+# 都带一个 kind，报告里按「卡在哪一步」归纳，并指名道姓说是哪个程序在拦、下一步找谁。
+SKIP_KINDS = (
+    ("read_blocked", "读取阶段 · 加密驱动拦截",
+     "程序在这里读到的是密文，源码根本没进内存。",
+     "让 IT 把上面的「读取程序」加进加密客户端白名单，或改用能解密的 Python 重跑。"),
+    ("write_blocked", "写入阶段 · 输出目录写不进",
+     "源文件已读出，但往输出目录写明文时被拒绝（权限 / 只读 / 同步盘）。",
+     "把输出目录换到本地磁盘（别放 OneDrive 同步目录或网络盘）后重跑。"),
+    ("io_busy", "读写阶段 · 文件被占用或磁盘报错",
+     "重试 3 次仍拿不到这个文件（被编辑器 / 解压 / 杀软扫描占着）。",
+     "关掉占用这些文件的程序后重跑。"),
+    ("verify_blocked", "校验阶段 · 转出来了但裁判读不回明文",
+     "落盘后加密客户端又给输出文件加了密文头，或浏览器读不到。",
+     "输出目录本身被加密策略覆盖：换到 %%TEMP%% 或 U 盘重跑。"),
+    ("other", "其它原因", "见下面逐条错误。", "把这份报告发给维护者。"),
+)
+
+
+def _reader_label():
+    """当前是谁在读源文件 —— 报告里要指名道姓，IT 才知道给谁加白名单。"""
+    try:
+        exe = os.path.abspath(sys.executable)
+    except Exception:
+        exe = "-"
+    return "%s（%s）" % (exe, "打包 exe" if getattr(sys, "frozen", False) else "Python")
+
+
+def _skip_kind(exc=None, text=""):
+    """把一次失败归到「读取 / 写入 / 占用 / 其它」中的一类。"""
+    text = text or (str(exc) if exc is not None else "")
+    low = text.lower()
+    if (isinstance(exc, SourceUnreadable) or "密文" in text
+            or "不可解密" in text or "读不成明文" in text):
+        return "read_blocked"
+    if isinstance(exc, OSError):
+        if (getattr(exc, "winerror", None) in TRANSIENT_WINERR
+                or exc.errno in (errno.EACCES, errno.EBUSY, errno.EAGAIN)):
+            return "io_busy"
+    if "写入" in text or "denied" in low or "permission" in low or "拒绝" in text:
+        return "write_blocked"
+    return "other"
+
+
+def _kind_title(kind):
+    for k, title, _why, _todo in SKIP_KINDS:
+        if k == kind:
+            return title
+    return "其它原因"
+
+
+def _kind_counts(rows, default="other"):
+    out = {}
+    for r in rows or []:
+        k = (r.get("kind") if isinstance(r, dict) else None) or default
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def _cause_summary(skipped=(), blocked=(), unverified=()):
+    """一句话说清「为什么没全转出来」，给命令行和界面用。"""
+    counts = {}
+    for k, n in _kind_counts(skipped, "read_blocked").items():
+        title = _kind_title(k)
+        counts[title] = counts.get(title, 0) + n
+    for _k, n in _kind_counts(blocked, "verify_blocked").items():
+        counts["校验阶段 · 裁判读不回明文"] = counts.get("校验阶段 · 裁判读不回明文", 0) + n
+    if unverified:
+        counts["校验阶段 · 没能复核"] = len(unverified)
+    if not counts:
+        return "无"
+    parts = ["%s %d 个" % (k, n)
+             for k, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+    return "；".join(parts)
 
 
 def _find_chrome():
@@ -1011,7 +1088,8 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
     for path in paths:
         rel = os.path.relpath(path, src)
         if path in preskip:
-            pre_rows.append({"file": rel, "src": path, "error": preskip[path]})
+            pre_rows.append({"file": rel, "src": path, "error": preskip[path],
+                             "kind": "read_blocked"})
             if on_line:
                 on_line("跳过 %s：%s" % (rel, preskip[path]))
             continue
@@ -1024,7 +1102,8 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
             return ({"rel": rel, "src": path, "size": size, "sha256": sha,
                      "head": head, "final": final}, None)
         except Exception as exc:
-            return (None, {"file": rel, "src": path, "error": str(exc)})
+            return (None, {"file": rel, "src": path, "error": str(exc),
+                           "kind": _skip_kind(exc)})
 
     total = len(plan)
     results = [None] * total
@@ -1451,6 +1530,37 @@ def write_report(dest, data, env=None):
         "",
     ]
 
+    # v1.3.4：没全部转出来时，先说清「卡在哪一步、谁在拦、下一步找谁」
+    if skipped or blocked or unverified:
+        counts = _kind_counts(skipped, "read_blocked")
+        if unverified:
+            counts["verify_unverified"] = len(unverified)
+        lines.append("【拦截点分析】")
+        lines.append("  读取程序：%s" % _reader_label())
+        for kind, title, why, todo in SKIP_KINDS:
+            n = counts.get(kind, 0)
+            if not n:
+                continue
+            extra = ""
+            if kind == "read_blocked":
+                names = [x.get("file", "") for x in skipped
+                         if isinstance(x, dict) and (x.get("kind") or "read_blocked") == "read_blocked"]
+                names = [x for x in names if x][:3]
+                if names:
+                    extra = "（如：%s%s）" % ("、".join(names),
+                                              " 等" if n > len(names) else "")
+            lines.append("  %s：%d 个%s" % (title, n, extra))
+            lines.append("      %s" % why)
+            lines.append("      怎么办：%s" % todo)
+        if counts.get("verify_unverified"):
+            lines.append("  校验阶段 · 没能复核：%d 个" % counts["verify_unverified"])
+            lines.append("      裁判进程不可用或整批超时，这些文件不能算「已确认明文」。")
+            lines.append("      怎么办：装 Chrome/Edge 后重跑，或把输出拿到另一台电脑复核。")
+        lines.append("  合计没转出：%d 个（成功 %d 个）"
+                     % (len(skipped) + len(blocked) + len(unverified),
+                        data.get("okCount", 0)))
+        lines.append("")
+
     full = None
     if skipped:
         why = {}
@@ -1467,6 +1577,8 @@ def write_report(dest, data, env=None):
             with open(_lp(full), "w", encoding="utf-8") as fh:
                 fh.write("以下 %d 个文件没有转出明文（v%s）\n" % (len(skipped), VERSION))
                 fh.write("处理办法：改用能解密的 Python 重跑，或让 IT 放行本工具\n\n")
+                fh.write("拦截点：%s\n" % _cause_summary(skipped))
+                fh.write("读取程序：%s\n\n" % _reader_label())
                 for r in skipped:
                     if isinstance(r, dict):
                         fh.write("%s\t%s\n" % (r.get("file", ""), r.get("error", "")))
@@ -1951,7 +2063,9 @@ class UploadTab(ProgMixin, tk.Frame):
                     "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0,
                                "ok": w == "OK", "why": w} for r, s, w in rows],
                     "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
-                    "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+                    "skipped": [{"file": x["file"], "error": x["error"],
+                                 "kind": x.get("kind") or "read_blocked"}
+                                for x in result["skipped"]],
                     "blocked": blocked,
                     "unverified": vres["unverified"],
                     "dest": dest}
@@ -1999,11 +2113,14 @@ class UploadTab(ProgMixin, tk.Frame):
         self._reset()
         text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
                 "所以源文件读出来还是密文，转换已经中止（没有生成任何残缺副本）。\n\n"
+                "拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。\n"
+                "读取程序：%s\n\n"
                 "抽样的问题文件：\n%s\n\n"
                 "解决办法：\n"
                 "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
                 "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
-                "  2. 或者让 IT 把这个工具加进加密客户端白名单。" % detail)
+                "  2. 或者让 IT 把这个工具加进加密客户端白名单。"
+                % (_reader_label(), detail))
         if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
             ok, note = delegate_to_python(paths)
             if ok:
@@ -2059,6 +2176,8 @@ class UploadTab(ProgMixin, tk.Frame):
                              % len(unverified))
             if not data.get("browserChecked"):
                 parts.append("本次没有做明文复核，不能确认这些副本对上传平台是明文。")
+            parts.insert(0, "拦截点：%s" % _cause_summary(
+                data.get("skipped") or [], blocked, unverified))
             messagebox.showerror("转换未全部通过",
                                  "\n\n".join(parts) + tail)
         else:
@@ -2287,7 +2406,9 @@ class WorkspaceTab(tk.Frame):
                     "rescued": vres["rescued"],
                     "skippedCount": len(result["skipped"]),
                     "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
-                    "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+                    "skipped": [{"file": x["file"], "error": x["error"],
+                                 "kind": x.get("kind") or "read_blocked"}
+                                for x in result["skipped"]],
                     "blocked": blocked,
                     "unverified": vres["unverified"],
                     "dest": ws}
@@ -2318,11 +2439,14 @@ class WorkspaceTab(tk.Frame):
         self._build_reset()
         text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
                 "所以仓库里的源文件读出来还是密文，工作区没有生成。\n\n"
+                "拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。\n"
+                "读取程序：%s\n\n"
                 "抽样的问题文件：\n%s\n\n"
                 "解决办法：\n"
                 "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
                 "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
-                "  2. 或者让 IT 把这个工具加进加密客户端白名单。" % detail)
+                "  2. 或者让 IT 把这个工具加进加密客户端白名单。"
+                % (_reader_label(), detail))
         if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
             ok, note = delegate_to_python(paths)
             if ok:
@@ -2350,6 +2474,8 @@ class WorkspaceTab(tk.Frame):
                 parts.append("有 %d 个文件没能通过明文复核。" % len(unverified))
             if not data.get("browserChecked"):
                 parts.append("本次没有做明文复核，不能确认工作区里的文件是明文。")
+            parts.insert(0, "拦截点：%s" % _cause_summary(
+                skipped, blocked, unverified))
             self.app.set_status("✘ 工作区未通过校验，先别交给 AI")
             messagebox.showerror(
                 "生成未全部通过",
@@ -2866,7 +2992,9 @@ def run_pipeline(src, dest, src_file=None, on_line=None, on_progress=None, env=N
             "items": [{"rel": r, "sizeKB": (s or 0) / 1024.0, "ok": w == "OK", "why": w}
                       for r, s, w in rows],
             "rows": [{"rel": r, "size": s, "why": w} for r, s, w in rows],
-            "skipped": [{"file": x["file"], "error": x["error"]} for x in result["skipped"]],
+            "skipped": [{"file": x["file"], "error": x["error"],
+                         "kind": x.get("kind") or "read_blocked"}
+                        for x in result["skipped"]],
             "blocked": blocked,
             "unverified": vres["unverified"],
             "dest": dest}
@@ -2898,6 +3026,8 @@ def _cli_convert(src, dst):
                                                 on_progress=prog, env=env)
     except SourceUnreadable as e:
         lines.append("源文件解不开：%s" % e.detail)
+        lines.append("拦截点：读取阶段 —— 加密驱动把密文交给了程序，转换没有开始")
+        lines.append("读取程序：%s" % _reader_label())
         lines.append("问题文件：%s" % "、".join((e.paths or [])[:5]))
         if "--delegated" in sys.argv:
             lines.append("已经换过一次 Python 了仍然解不开：说明这台电脑的加密客户端"
@@ -2945,6 +3075,10 @@ def _cli_convert(src, dst):
     else:
         lines.append("结论：一个文件都没转出来 —— 当前程序读不了加密文件，"
                      "改用能解密的 Python 再跑一次（双击「启动明文中转工具.cmd」）")
+    if not data["ok"]:
+        lines.append("原因：%s" % _cause_summary(
+            data.get("skipped") or [], data.get("blocked") or [],
+            data.get("unverified") or []))
     _cli_dump(lines, "明文中转工具-转换", env)
     if data["ok"]:
         return 0
