@@ -45,7 +45,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 
 # tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
 # --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
@@ -2238,7 +2238,7 @@ class UploadTab(ProgMixin, tk.Frame):
 
 
 # ---------------- 模式二：AI 工作区 ----------------
-class WorkspaceTab(tk.Frame):
+class WorkspaceTab(ProgMixin, tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, bg=BG)
         self.app = app
@@ -2254,9 +2254,9 @@ class WorkspaceTab(tk.Frame):
         c1, col1, _ = make_step(body, "1", "选择 GitLab 拉下来的仓库目录",
                                 "工作区会跳过 .git / 依赖目录，只把源码转成明文")
         c1.pack(fill="x")
-        tk.Label(col1, textvariable=self.repo_info if hasattr(self, "repo_info") else tk.StringVar(
-            value="未选择仓库"), bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
         self.repo_info = tk.StringVar(value="未选择仓库")
+        tk.Label(col1, textvariable=self.repo_info, bg=CARD, fg=MUTED,
+                 font=(FONT, 9)).pack(anchor="w")
         self.btn_repo = ttk.Button(col1, text="浏览仓库…", style="Primary.TButton", command=self.pick_repo)
         self.btn_repo.pack(anchor="w", pady=(8, 0))
         self.repo_label = tk.Label(col1, text="", bg=CARD, fg=INK, font=("Consolas", 9),
