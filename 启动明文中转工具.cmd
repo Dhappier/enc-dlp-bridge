@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  enc-dlp-bridge launcher v1.3.5
+rem  enc-dlp-bridge launcher v1.4.1
 rem  ASCII only on purpose: console code pages differ between
 rem  machines, and non-ASCII text would turn into garbage and hide
 rem  the real error message.
