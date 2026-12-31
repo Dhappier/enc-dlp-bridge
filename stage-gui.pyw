@@ -45,7 +45,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.3.5"
+VERSION = "1.4.0"
 
 # tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
 # --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
@@ -609,7 +609,7 @@ def _browser_heads(paths, wait_seconds=25):
             "(async()=>{const fs=%s;const out=[];"
             "for(const f of fs){let h='ERR';try{const r=await fetch(f);"
             "const b=new Uint8Array(await r.arrayBuffer());"
-            "h=Array.from(b.slice(0,16)).map(x=>x.toString(16).padStart(2,'0')).join('');"
+            "h=b.length?Array.from(b.slice(0,16)).map(x=>x.toString(16).padStart(2,'0')).join(''):'EMPTY';"
             "}catch(e){h='ERR';}out.push(h);}"
             "document.getElementById('out').textContent='HEADHEX'+out.join(',')+'ENDHEAD';"
             "})();" % json.dumps([_file_url(p) for p in paths])
@@ -639,6 +639,9 @@ def _browser_heads(paths, wait_seconds=25):
         result = {}
         for path, head_hex in zip(paths, parts):
             head_hex = head_hex.strip()
+            if head_hex == "EMPTY":
+                result[path] = b""        # 0 字节文件：读成功，就是空的，不是密文
+                continue
             try:
                 result[path] = bytes.fromhex(head_hex) if head_hex else None
             except ValueError:
@@ -1557,7 +1560,7 @@ def write_report(dest, data, env=None):
             lines.append("      裁判进程不可用或整批超时，这些文件不能算「已确认明文」。")
             lines.append("      怎么办：装 Chrome/Edge 后重跑，或把输出拿到另一台电脑复核。")
         lines.append("  合计没转出：%d 个（成功 %d 个）"
-                     % (len(skipped) + len(blocked) + len(unverified),
+                     % (len(skipped) + len(blocked),
                         data.get("okCount", 0)))
         lines.append("")
 
@@ -1605,9 +1608,15 @@ def write_report(dest, data, env=None):
     if data.get("ok"):
         verdict = "全部文件均为明文，可以放心上传 / 交给 AI。"
     elif data.get("okCount"):
-        verdict = ("部分完成：有 %d 个文件没转出来，这份副本不完整，别当完整仓库用。"
-                   "处理办法：改用能解密的 Python 重跑（见跳过清单），"
-                   "或让 IT 把本工具加进白名单。" % len(skipped))
+        missing = len(skipped) + len(blocked)
+        if missing:
+            verdict = ("部分完成：有 %d 个文件没转出来，这份副本不完整，别当完整仓库用。"
+                       "处理办法：改用能解密的 Python 重跑（见跳过清单），"
+                       "或让 IT 把本工具加进白名单。" % missing)
+        else:
+            verdict = ("转换完成，但有 %d 个文件没能复核（裁判不可用或整批超时）；"
+                       "建议装 Chrome/Edge 后重跑一次复核，确认全是明文再上传。"
+                       % len(unverified))
     else:
         verdict = ("一个文件都没转出来：当前程序读不了加密文件，"
                    "请改用能解密的 Python 重跑（双击「启动明文中转工具.cmd」）。")
@@ -1662,8 +1671,12 @@ class App(tk.Tk):
             self.s = max(1.0, dpi / 96.0)
         except Exception:
             self.s = 1.0
-        self.geometry(f"{int(1000 * self.s)}x{int(860 * self.s)}")
-        self.minsize(int(920 * self.s), int(760 * self.s))
+        # 高度按屏幕自适应：小屏笔记本不被裁掉，大屏给足空间露出「转换结果」
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(int(1000 * self.s), max(800, sw - 40))
+        h = min(int(970 * self.s), max(640, sh - 100))
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(int(920 * self.s), w), min(int(720 * self.s), h))
         self.configure(bg=BG)
 
         self.status = tk.StringVar(value="选择上面的模式开始")
@@ -1672,6 +1685,7 @@ class App(tk.Tk):
         self._styles()
         self._layout()
         self._center()
+        self.after(700, self._auto_probe)
 
     def _styles(self):
         st = ttk.Style(self)
@@ -1715,6 +1729,12 @@ class App(tk.Tk):
         wrap = tk.Frame(self, bg=BG)
         wrap.pack(fill="both", expand=True, padx=22, pady=(12, 0))
 
+        # 先占住底部：提示条 / 状态 / 日志。若在 Notebook 之后才 pack，
+        # Notebook 的 expand 会吃光空间，这些控件永远不会显示（v1.3.x 的实际问题）。
+        bottom = tk.Frame(wrap, bg=BG)
+        bottom.pack(side="bottom", fill="x")
+        self.notice_host = bottom
+
         nb = ttk.Notebook(wrap)
         nb.pack(fill="both", expand=True)
         self.upload = UploadTab(nb, self)
@@ -1722,10 +1742,7 @@ class App(tk.Tk):
         nb.add(self.upload, text="① 上传中转")
         nb.add(self.workspace, text="② AI 工作区")
 
-        tk.Label(wrap, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9),
-                 anchor="w").pack(side="bottom", fill="x", pady=(8, 8))
-
-        self.log_wrap = tk.Frame(wrap, bg=BG)
+        self.log_wrap = tk.Frame(bottom, bg=BG)
         self.log_wrap.pack(side="bottom", fill="x")
         self.log_btn = ttk.Button(self.log_wrap, text="查看运行日志 ▾", style="Ghost.TButton",
                                   command=self.toggle_log)
@@ -1735,6 +1752,20 @@ class App(tk.Tk):
                                 fg="#cbd5e1", insertbackground="#cbd5e1", relief="flat", wrap="word")
         self.log_text.pack(fill="both", expand=True, padx=10, pady=8)
         self.log_text.configure(state="disabled")
+
+        tk.Label(bottom, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9),
+                 anchor="w").pack(side="bottom", fill="x", pady=(8, 8))
+
+        # 非模态提示条：出错只说一次、就地说清，不再用模态框打断用户
+        self.notice_bar = tk.Frame(bottom, bg="#fef3c7")
+        self.notice_lbl = tk.Label(self.notice_bar, text="", bg="#fef3c7", fg="#92400e",
+                                   justify="left", anchor="w",
+                                   wraplength=int(880 * self.s), font=(FONT, 9))
+        self.notice_lbl.pack(side="left", fill="x", expand=True, padx=12, pady=8)
+        ttk.Button(self.notice_bar, text="详情", style="Ghost.TButton",
+                   command=self.show_log).pack(side="right", padx=(0, 6))
+        ttk.Button(self.notice_bar, text="✕", style="Ghost.TButton",
+                   command=self.notice_hide).pack(side="right", padx=(0, 6))
 
     def _center(self):
         self.update_idletasks()
@@ -1776,15 +1807,16 @@ class App(tk.Tk):
                              "换一个加密文件再测一次。")
         text = "\n".join(lines)
         path = _cli_dump(lines, "明文中转工具-诊断", env)
-        messagebox.showinfo("环境诊断", text + ("\n\n已写入：\n%s" % path if path else ""))
+        self.notice("warn" if "读不到明文" in text else "ok",
+                    "环境诊断完成" + ("（报告：%s）" % path if path else ""),
+                    [x for x in lines
+                     if x.startswith(("运行方式", "浏览器", "加密环境", "结论"))])
 
     # 共享
     def set_status(self, text):
         self.status.set(text)
 
     def log(self, text):
-        if not self.log_open:
-            self.toggle_log()
         self.log_text.configure(state="normal")
         self.log_text.insert("end", text + "\n")
         self.log_text.see("end")
@@ -1798,6 +1830,52 @@ class App(tk.Tk):
             self.log_body.pack(fill="x")
             self.log_btn.configure(text="收起日志 ▴")
         self.log_open = not self.log_open
+
+    def show_log(self):
+        if not self.log_open:
+            self.toggle_log()
+
+    def notice_hide(self):
+        self.notice_bar.pack_forget()
+
+    def notice(self, kind, title, lines=()):
+        """非模态提示条：kind = bad / warn / ok；详情自动写进日志。"""
+        palette = {"bad": ("#fee2e2", "#991b1b"),
+                   "warn": ("#fef3c7", "#92400e"),
+                   "ok": ("#dcfce7", "#166534")}
+        bg, fg = palette.get(kind, palette["warn"])
+        body = [str(x) for x in lines if str(x).strip()]
+        self.notice_bar.configure(bg=bg)
+        self.notice_lbl.configure(
+            bg=bg, fg=fg,
+            text=title + (("\n" + "\n".join(body[:4])) if body else ""))
+        self.notice_bar.pack(fill="x", pady=(6, 0))
+        self.log("[%s] %s" % (kind.upper(), title))
+        for line in body:
+            self.log("  " + line)
+
+    def _auto_probe(self):
+        """启动后台探测本机加密环境：能用就直接用，不能用就一次性说清。"""
+        def work():
+            try:
+                env = probe_env(force=False)
+            except Exception:
+                return
+            try:
+                self.after(0, lambda: self._env_ready(env))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _env_ready(self, env):
+        if env.get("fallback"):
+            self.set_status("环境：未探测到加密环境（没有 Chrome/Edge），按内置清单工作")
+            return
+        controlled = env.get("controlled") or []
+        readers = "、".join(env.get("readers") or []) or "无"
+        self.set_status("环境就绪：受控扩展名 %d 个（%s）· 裁判 %s"
+                        % (len(controlled), "、".join(controlled) or "无", readers))
 
     def copy(self, text, hint="已复制"):
         self.clipboard_clear()
@@ -2106,28 +2184,35 @@ class UploadTab(ProgMixin, tk.Frame):
     def _fail(self, msg):
         self._reset()
         self.app.set_status(msg)
-        messagebox.showerror("转换失败", msg)
+        self.app.notice("bad", msg)
 
     def _unreadable(self, msg, detail, paths=None):
-        """源文件读出来是密文：这是「用错进程」而不是「文件坏了」，要说人话。"""
+        """源文件读出来是密文：这是「用错进程」而不是「文件坏了」。
+
+        v1.4.0：不再弹「要不要换 Python」——直接自动挑一个能解密的 Python 重启；
+        挑不到就地把原因和下一步显示在提示条里，不打断用户。
+        """
         self._reset()
-        text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
-                "所以源文件读出来还是密文，转换已经中止（没有生成任何残缺副本）。\n\n"
-                "拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。\n"
-                "读取程序：%s\n\n"
-                "抽样的问题文件：\n%s\n\n"
-                "解决办法：\n"
-                "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
-                "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
-                "  2. 或者让 IT 把这个工具加进加密客户端白名单。"
-                % (_reader_label(), detail))
-        if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
-            ok, note = delegate_to_python(paths)
-            if ok:
-                self.app.set_status(note)
-                self.after(800, self.app.destroy)
-            else:
-                messagebox.showerror("无法改用 Python", note)
+        steps = ["拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。",
+                 "读取程序：%s" % _reader_label(),
+                 "抽样的问题文件：%s" % detail]
+        if "--delegated" in sys.argv:
+            steps.append("已经自动换过一次 Python 仍然解不开：这台电脑连 python.exe 都没被放行，"
+                         "需要让 IT 把本工具加入加密客户端白名单。")
+            self.app.set_status("✘ 源文件解不开：本机连 Python 都没被放行")
+            self.app.notice("bad", "转换已中止：加密客户端没有放行本工具", steps)
+            return
+        ok, note = delegate_to_python(paths)
+        if ok:
+            self.app.set_status("已自动换成能解密的 Python，正在重启工具…")
+            self.app.log(note)
+            self.after(900, self.app.destroy)
+            return
+        steps.append("自动改用 Python 失败：%s" % note)
+        steps.append("下一步：双击「启动明文中转工具.cmd」用自带 python 打开，"
+                     "或让 IT 把本工具加进加密客户端白名单。")
+        self.app.set_status("✘ 源文件解不开，且本机没有能解密的 Python")
+        self.app.notice("bad", "转换已中止：加密客户端没有放行本工具", steps)
 
     def _done(self, data):
         self._reset()
@@ -2178,8 +2263,11 @@ class UploadTab(ProgMixin, tk.Frame):
                 parts.append("本次没有做明文复核，不能确认这些副本对上传平台是明文。")
             parts.insert(0, "拦截点：%s" % _cause_summary(
                 data.get("skipped") or [], blocked, unverified))
-            messagebox.showerror("转换未全部通过",
-                                 "\n\n".join(parts) + tail)
+            self.app.notice("bad",
+                            "转换未全部通过：%d 个文件没转成明文"
+                            % (skipped + failed + len(unverified)), parts)
+            if rep_path:
+                self.app.log("完整清单：%s" % rep_path)
         else:
             self.badge3.configure(bg=OK)
             for b in (self.btn_copy, self.btn_open, self.btn_clean):
@@ -2205,9 +2293,10 @@ class UploadTab(ProgMixin, tk.Frame):
         # 安全边界：只允许删除 UPLOAD_ROOT 里面的目录
         if not (target.lower() == root.lower()
                 or target.lower().startswith(root.lower() + os.sep)):
-            messagebox.showerror(
-                "拒绝删除",
-                f"目标不在中转目录内，已取消：\n{target}\n\n只允许删除 {root} 下面的内容。")
+            self.app.set_status("✘ 拒绝删除：目标不在中转目录内")
+            self.app.notice("bad", "拒绝删除",
+                            ["目标不在中转目录内，已取消：%s" % target,
+                             "只允许删除 %s 下面的内容。" % root])
             return
         if not messagebox.askyesno("确认清理", f"删除中转目录和明文副本？\n{target}"):
             return
@@ -2218,14 +2307,15 @@ class UploadTab(ProgMixin, tk.Frame):
         except Exception as exc:
             self.app.log(f"[清理失败] {exc}")
             self.app.set_status(f"清理失败：{exc}")
-            messagebox.showerror(
-                "清理失败",
-                f"{exc}\n\n常见原因是文件被占用（浏览器上传面板、编辑器还开着这个目录）。"
-                "关掉占用它的程序再试。")
+            self.app.notice("bad", "清理失败",
+                            [str(exc),
+                             "常见原因是文件被占用（浏览器上传面板、编辑器还开着这个目录）。",
+                             "关掉占用它的程序再试。"])
             return
         if os.path.isdir(target):
             self.app.set_status("清理后目录仍存在，可能有文件被占用")
-            messagebox.showwarning("未能完全删除", f"目录仍存在：\n{target}")
+            self.app.notice("warn", "未能完全删除：目录仍存在",
+                            [target, "可能有程序正占着里面的文件，关掉后再试。"])
             return
         self.tree.delete(*self.tree.get_children())
         self.empty.place(relx=0.5, rely=0.45, anchor="center")
@@ -2433,27 +2523,30 @@ class WorkspaceTab(ProgMixin, tk.Frame):
     def _build_fail(self, msg):
         self._build_reset()
         self.app.set_status(msg)
-        messagebox.showerror("生成失败", msg)
+        self.app.notice("bad", msg)
 
     def _build_unreadable(self, msg, detail, paths=None):
         self._build_reset()
-        text = ("这台电脑上的加密客户端没有放行当前运行的程序，"
-                "所以仓库里的源文件读出来还是密文，工作区没有生成。\n\n"
-                "拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。\n"
-                "读取程序：%s\n\n"
-                "抽样的问题文件：\n%s\n\n"
-                "解决办法：\n"
-                "  1. 换一个能解密的 Python 运行（Release 包自带 python\\pythonw.exe，"
-                "或双击「启动明文中转工具.cmd」），加密客户端通常放行 python.exe；\n"
-                "  2. 或者让 IT 把这个工具加进加密客户端白名单。"
-                % (_reader_label(), detail))
-        if messagebox.askyesno("源文件解不开", text + "\n\n现在换一个能解密的 Python 重新启动工具？"):
-            ok, note = delegate_to_python(paths)
-            if ok:
-                self.app.set_status(note)
-                self.after(800, self.app.destroy)
-            else:
-                messagebox.showerror("无法改用 Python", note)
+        steps = ["拦截点：读取阶段 —— 加密驱动把密文交给了程序，内容根本没被读进来。",
+                 "读取程序：%s" % _reader_label(),
+                 "抽样的问题文件：%s" % detail]
+        if "--delegated" in sys.argv:
+            steps.append("已经自动换过一次 Python 仍然解不开：这台电脑连 python.exe 都没被放行，"
+                         "需要让 IT 把本工具加入加密客户端白名单。")
+            self.app.set_status("✘ 源文件解不开：本机连 Python 都没被放行")
+            self.app.notice("bad", "工作区未生成：加密客户端没有放行本工具", steps)
+            return
+        ok, note = delegate_to_python(paths)
+        if ok:
+            self.app.set_status("已自动换成能解密的 Python，正在重启工具…")
+            self.app.log(note)
+            self.after(900, self.app.destroy)
+            return
+        steps.append("自动改用 Python 失败：%s" % note)
+        steps.append("下一步：双击「启动明文中转工具.cmd」用自带 python 打开，"
+                     "或让 IT 把本工具加进加密客户端白名单。")
+        self.app.set_status("✘ 源文件解不开，且本机没有能解密的 Python")
+        self.app.notice("bad", "工作区未生成：加密客户端没有放行本工具", steps)
 
     def _build_done(self, data):
         self._build_reset()
@@ -2477,10 +2570,11 @@ class WorkspaceTab(ProgMixin, tk.Frame):
             parts.insert(0, "拦截点：%s" % _cause_summary(
                 skipped, blocked, unverified))
             self.app.set_status("✘ 工作区未通过校验，先别交给 AI")
-            messagebox.showerror(
-                "生成未全部通过",
-                "\n\n".join(parts)
-                + (("\n\n完整清单见报告：\n%s" % rep_path) if rep_path else ""))
+            self.app.notice("bad",
+                            "工作区未通过校验：%d 个文件有问题"
+                            % (len(skipped) + len(blocked) + len(unverified)), parts)
+            if rep_path:
+                self.app.log("完整清单：%s" % rep_path)
             return
         self.ws = data.get("dest") or self.ws
         self.ws_txt.set(self.ws)
@@ -2573,13 +2667,15 @@ class WorkspaceTab(ProgMixin, tk.Frame):
             _root = os.path.abspath(WORK_ROOT)
             _tgt = os.path.abspath(target)
             if _tgt == _root or os.path.commonpath([_tgt, _root]) != _root:
-                messagebox.showerror(
-                    "拒绝删除",
-                    "只能清除下面这个目录里的工作区副本：\n%s\n\n选中的是：\n%s"
-                    % (_root, _tgt))
+                self.app.set_status("✘ 拒绝删除：选中的目录不在工作区根目录下")
+                self.app.notice("bad", "拒绝删除",
+                                ["只能清除下面这个目录里的工作区副本：%s" % _root,
+                                 "选中的是：%s" % _tgt])
                 return
         except ValueError:
-            messagebox.showerror("拒绝删除", "选中的目录不在工作区根目录下：\n%s" % target)
+            self.app.set_status("✘ 拒绝删除：选中的目录不在工作区根目录下")
+            self.app.notice("bad", "拒绝删除",
+                            ["选中的目录不在工作区根目录下：%s" % target])
             return
         # 先算清要删多少，让用户在确认框里看到真实数字（含依赖/构建目录）
         try:
@@ -2613,17 +2709,16 @@ class WorkspaceTab(ProgMixin, tk.Frame):
         except Exception as exc:
             self.app.log(f"[清除失败] {exc}")
             self.app.set_status(f"清除失败：{exc}")
-            messagebox.showerror(
-                "清除失败",
-                f"{exc}\n\n常见原因是文件正被占用（编辑器、终端、AI 工具还开着那个目录）。"
-                "关掉占用它的程序再试。")
+            self.app.notice("bad", "清除失败",
+                            [str(exc),
+                             "常见原因是文件正被占用（编辑器、终端、AI 工具还开着那个目录）。",
+                             "关掉占用它的程序再试。"])
             return
 
         if os.path.isdir(target):
             self.app.set_status("清除后目录仍然存在，可能有文件被占用，请手动检查")
-            messagebox.showwarning(
-                "未能完全删除",
-                f"目录仍存在：\n{target}\n\n可能有程序正占着里面的文件，关掉后再试。")
+            self.app.notice("warn", "未能完全删除：目录仍存在",
+                            [target, "可能有程序正占着里面的文件，关掉后再试。"])
             return
 
         # 复位界面状态
@@ -2669,7 +2764,7 @@ class WorkspaceTab(ProgMixin, tk.Frame):
         self.busy = False
         self.btn_diff.configure(state="normal")
         self.app.set_status(msg)
-        messagebox.showerror("比对失败", msg)
+        self.app.notice("bad", msg)
 
     def _diff_done(self, added, modified, deleted):
         self.busy = False
@@ -2692,7 +2787,7 @@ class WorkspaceTab(ProgMixin, tk.Frame):
         added, modified, deleted = self.diff
         todo = added + modified
         if not todo and not (self.del_var.get() and deleted):
-            messagebox.showinfo("没有可回写的内容", "先点「检测变更」。")
+            self.app.set_status("没有可回写的内容：先点「检测变更」。")
             return
         msg = f"将回写 {len(todo)} 个文件到仓库：\n{self.repo}\n\n新增 {len(added)} · 修改 {len(modified)}"
         if self.del_var.get() and deleted:
@@ -3140,7 +3235,7 @@ def _cli_tag(b):
 
 
 def _cli_dump(lines, base="明文中转工具-诊断", env=None):
-    """把诊断结果落成文件；窗口版 exe 没有控制台，再弹个窗告诉用户文件在哪。"""
+    """把诊断结果落成文件并打印（无控制台时由调用方读文件，不弹任何窗口）。"""
     path = os.path.join(TEMP, _helper_name(base, env))
     try:
         with open(path, "w", encoding="utf-8") as fh:
@@ -3151,13 +3246,6 @@ def _cli_dump(lines, base="明文中转工具-诊断", env=None):
     for ln in lines:
         try:
             print(ln)
-        except Exception:
-            pass
-    if getattr(sys, "frozen", False) and "--quiet" not in sys.argv:
-        try:
-            ctypes.windll.user32.MessageBoxW(
-                None, "\n".join(lines[:40]) + ("\n\n已写入：\n%s" % path if path else ""),
-                "明文中转工具 · 诊断", 0x40)
         except Exception:
             pass
     return path
