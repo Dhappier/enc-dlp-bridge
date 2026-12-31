@@ -45,7 +45,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 # tkinter 只在开图形界面时才用得上。命令行模式（--convert / --head / --probe /
 # --diag / --selftest）必须能在没有 tkinter 的机器上照常跑完 —— 自带 Python 的
@@ -411,12 +411,11 @@ class SourceUnreadable(Exception):
 def preflight_sources(paths, env=None, on_line=None, limit=24):
     """转换前抽样确认「本进程读得到明文」。
 
-    判据（v1.3.3 起分两档，不再一票否决整批）：
-      · 抽样里的受控扩展名（.py/.cpp/.h …）**一个都读不出来** —— 说明当前进程
-        根本不在加密客户端白名单里，整批转换必然是残缺的，立即中止；
-      · 只有个别文件读不到 —— 只跳过这几个，其余照常转换，报告里写清原因。
-    旧行为（任何一个坏就整批中止）会让「一个被独占的文件」毁掉整个目录的转换，
-    用户看到的就是「只转换了一部分、和没用一样」。
+    v1.4.1：只要抽样里的受控扩展名（.py/.cpp/.h …）有**任何一个**读到密文，
+    就说明当前进程没被加密客户端完整放行（常见：exe 读不了 .cpp/.h，但 .py 能读）。
+    这时绝不做「部分转换、其余静默跳过」，而是中止并交给 delegate_to_python
+    自动换一个真能解密的 Python 重新跑。只有在已经用 Python 启动过（--delegated）
+    之后仍然读不到的文件，才记为跳过并在报告里写明原因。
 
     返回 (ok, 详情文本, 出问题的源文件列表)。
     """
@@ -424,7 +423,17 @@ def preflight_sources(paths, env=None, on_line=None, limit=24):
     pri, rest = [], []
     for p in paths:
         (pri if _is_controlled_ext(os.path.splitext(p)[1], env) else rest).append(p)
-    sample = (pri[:16] + rest[:8])[:limit]
+
+    def _spread(seq, n):
+        """从 seq 里均匀取 n 个样本，避免只抽到开头清一色的 .py 而漏掉 .cpp。"""
+        if n <= 0:
+            return []
+        if len(seq) <= n:
+            return list(seq)
+        step = len(seq) / float(n)
+        return [seq[int(i * step)] for i in range(n)]
+
+    sample = (_spread(pri, max(1, limit - 8)) + _spread(rest, 8))
     pri_set = set(pri)
     bad = []
     for p in sample:
@@ -443,11 +452,14 @@ def preflight_sources(paths, env=None, on_line=None, limit=24):
             on_line("预检通过：抽样 %d 个源文件都能读到明文" % len(sample))
         return True, "", []
 
-    bad_set = set(bad_paths)
-    pri_sample = [p for p in sample if p in pri_set]
-    readable_pri = [p for p in pri_sample if p not in bad_set]
-    if pri_sample and not readable_pri:
-        # 受控样本全灭：当前进程读不了密文，一定要整批停下换 Python
+    bad_pri = [p for p in bad_paths if p in pri_set]
+    if bad_pri and "--delegated" not in sys.argv:
+        if on_line:
+            on_line("预检：抽样 %d 个里有 %d 个读到密文（受控扩展名），"
+                    "当前程序未获解密放行，改换能解密的 Python 重跑"
+                    % (len(sample), len(bad)))
+            for line in detail.splitlines():
+                on_line("  " + line.strip())
         return False, detail, bad_paths
 
     if on_line:
@@ -1065,6 +1077,8 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
         实测 1000 个小文件：串行 6.9s → 8 线程 1.5s。
         文件名仍由主线程预先分配，结果顺序与串行完全一致。
     """
+    if not src or not dst:
+        raise ValueError("源目录和目标目录都不能为空")
     src = os.path.abspath(src)
     dst = os.path.abspath(dst)
     if not os.path.isdir(src):
@@ -1120,6 +1134,17 @@ def stage(src, dst, on_line=None, on_progress=None, env=None, preflight=True):
             if on_progress:
                 on_progress(done, total)
 
+    # 预检抽样没抽到、但转换时撞上读成密文的文件（例如抽样的 .py 是明文，
+    # 而 .cpp 全部是密文）：不能只转出一部分就结束，立刻中止并换 Python 重跑。
+    if "--delegated" not in sys.argv:
+        read_blocked = [err for _item, err in results
+                        if err and err.get("kind") == "read_blocked"]
+        if read_blocked:
+            detail = "\n".join("  %s — %s" % (e.get("file", ""), e.get("error", ""))
+                               for e in read_blocked[:8])
+            raise SourceUnreadable(detail, [e.get("src") for e in read_blocked
+                                            if e.get("src")])
+
     items, skipped = [], list(pre_rows)
     n_ok = 0
     for item, err in results:
@@ -1166,8 +1191,9 @@ def stage_one(src_file, out_dir, on_line=None, env=None):
     os.makedirs(_lp(out_dir), exist_ok=True)
     env = env or ENV
     ok, detail, bad_paths = preflight_sources([src_file], env, on_line)
-    if not ok:
-        raise SourceUnreadable(detail, bad_paths)
+    if not ok or bad_paths:
+        raise SourceUnreadable(detail or "源文件在本机不可解密",
+                               bad_paths or [src_file])
     rel = os.path.basename(src_file)
     final = os.path.join(out_dir, _upload_name(rel, env))
     final, size, sha, head = _materialize(src_file, final)
@@ -1686,6 +1712,40 @@ class App(tk.Tk):
         self._layout()
         self._center()
         self.after(700, self._auto_probe)
+        self.after(1200, self._resume_from_args)
+
+    def _resume_from_args(self):
+        """v1.4.1：exe 自动切换成 Python 重启后，接着刚才的操作继续跑。
+
+        之前自动委派只是「重开一次窗口」，用户得重新选目录、重新点开始，
+        看起来像什么都没发生。这里把 --resume-build / --resume-upload 读出来，
+        选中对应的标签页并自动重跑。
+        """
+        argv = list(sys.argv[1:])
+
+        def _val(flag):
+            if flag in argv:
+                i = argv.index(flag)
+                if i + 1 < len(argv):
+                    return argv[i + 1]
+            return ""
+
+        repo = _val("--resume-build")
+        if repo and os.path.isdir(repo):
+            try:
+                self.nb.select(self.workspace)
+                self.workspace.set_repo(repo)
+                self.after(300, lambda: self.workspace.build(auto=True))
+            except Exception:
+                pass
+            return
+        src = _val("--resume-upload")
+        if src and (os.path.isdir(src) or _val("--resume-file")):
+            try:
+                self.nb.select(self.upload)
+                self.upload.set_source(src, _val("--resume-file"), auto_start=True)
+            except Exception:
+                pass
 
     def _styles(self):
         st = ttk.Style(self)
@@ -1737,6 +1797,7 @@ class App(tk.Tk):
 
         nb = ttk.Notebook(wrap)
         nb.pack(fill="both", expand=True)
+        self.nb = nb
         self.upload = UploadTab(nb, self)
         self.workspace = WorkspaceTab(nb, self)
         nb.add(self.upload, text="① 上传中转")
@@ -2026,39 +2087,53 @@ class UploadTab(ProgMixin, tk.Frame):
             ("state", "状态", 160, "center", False)])
         tw.pack(fill="both", expand=True)
 
-    def pick_file(self):
-        f = filedialog.askopenfilename(title="选择要转换的单个文件（例如加密的 PDF）")
-        if not f:
-            return
-        self.src_file = os.path.normpath(f)
-        self.src = os.path.dirname(self.src_file)
-        base = os.path.splitext(os.path.basename(self.src_file))[0]
-        self.name.set(base + "_明文")
-        self.src_label.configure(text=self.src_file)
+    def _apply_source(self, d, src_file=""):
+        if src_file:
+            self.src_file = os.path.normpath(src_file)
+            self.src = os.path.dirname(self.src_file)
+            base = os.path.splitext(os.path.basename(self.src_file))[0]
+            self.name.set(base + "_明文")
+            self.src_label.configure(text=self.src_file)
+        else:
+            self.src_file = ""
+            self.src = os.path.normpath(d)
+            self.name.set(os.path.basename(self.src))
+            self.src_label.configure(text=self.src)
         if not self.src_label.winfo_ismapped():
             self.src_label.pack(fill="x", pady=(8, 0))
         self.btn_run.configure(state="normal")
-        try:
-            size = os.path.getsize(self.src_file)
-        except OSError:
-            size = 0
-        self.count_txt.set("单个文件 · %s" % human_size(size))
-        self.app.set_status("已选择文件，点「开始转换」")
+
+    def set_source(self, src, src_file="", auto_start=False):
+        """选中源目录（或单个文件）；auto_start 给换 Python 重启后续跑用。"""
+        if src_file:
+            if not os.path.isfile(src_file):
+                return
+        elif not src or not os.path.isdir(src):
+            return
+        self._apply_source(src, src_file)
+        if src_file:
+            try:
+                size = os.path.getsize(src_file)
+            except OSError:
+                size = 0
+            self.count_txt.set("单个文件 · %s" % human_size(size))
+            self.app.set_status("已选择文件，点「开始转换」")
+        else:
+            self.count_txt.set("正在统计…")
+            self.app.set_status("文件夹已选择，点「开始转换」")
+            threading.Thread(target=self._scan, daemon=True).start()
+        if auto_start:
+            self.after(300, self.start)
+
+    def pick_file(self):
+        f = filedialog.askopenfilename(title="选择要转换的单个文件（例如加密的 PDF）")
+        if f:
+            self.set_source(os.path.dirname(f), f)
 
     def pick(self):
         d = filedialog.askdirectory(title="选择要上传的文件夹")
-        if not d:
-            return
-        self.src_file = ""
-        self.src = os.path.normpath(d)
-        self.name.set(os.path.basename(self.src))
-        self.src_label.configure(text=self.src)
-        if not self.src_label.winfo_ismapped():
-            self.src_label.pack(fill="x", pady=(8, 0))
-        self.btn_run.configure(state="normal")
-        self.count_txt.set("正在统计…")
-        self.app.set_status("文件夹已选择，点「开始转换」")
-        threading.Thread(target=self._scan, daemon=True).start()
+        if d:
+            self.set_source(d)
 
     def _scan(self):
         n, total, skipped = scan_tree(self.src)
@@ -2202,7 +2277,12 @@ class UploadTab(ProgMixin, tk.Frame):
             self.app.set_status("✘ 源文件解不开：本机连 Python 都没被放行")
             self.app.notice("bad", "转换已中止：加密客户端没有放行本工具", steps)
             return
-        ok, note = delegate_to_python(paths)
+        child = None
+        if self.src_file:
+            child = ["--resume-upload", self.src, "--resume-file", self.src_file]
+        elif self.src:
+            child = ["--resume-upload", self.src]
+        ok, note = delegate_to_python(paths, child)
         if ok:
             self.app.set_status("已自动换成能解密的 Python，正在重启工具…")
             self.app.log(note)
@@ -2414,7 +2494,11 @@ class WorkspaceTab(ProgMixin, tk.Frame):
     # -- 动作 --
     def pick_repo(self):
         d = filedialog.askdirectory(title="选择 GitLab 拉下来的仓库目录")
-        if not d:
+        if d:
+            self.set_repo(d)
+
+    def set_repo(self, d):
+        if not d or not os.path.isdir(d):
             return
         self.repo = os.path.normpath(d)
         self.repo_label.configure(text=self.repo)
@@ -2433,16 +2517,19 @@ class WorkspaceTab(ProgMixin, tk.Frame):
             text += f"（已跳过 {len(skipped)} 个依赖/构建目录）"
         self.after(0, lambda: self.repo_info.set(text))
 
-    def build(self):
+    def build(self, auto=False):
         if self.busy or not self.repo:
             return
-        if os.path.isdir(self.ws) and os.listdir(self.ws):
+        # v1.4.1：清理工作区后 self.ws 会被清空，这里每次重新按仓库名算出来，
+        # 避免 ws 为空时把明文直接写进程序所在的安装目录。
+        name = os.path.basename(self.repo) or "workspace"
+        self.ws = os.path.join(WORK_ROOT, name)
+        if os.path.isdir(self.ws) and os.listdir(self.ws) and not auto:
             if not messagebox.askyesno(
                     "覆盖工作区？",
                     "工作区已存在，重新生成会丢掉里面未回写的修改。\n\n"
                     f"{self.ws}\n\n确定继续？"):
                 return
-        name = os.path.basename(self.repo) or "workspace"
         self.busy = True
         self.btn_build.configure(state="disabled")
         self.btn_diff.configure(state="disabled")
@@ -2452,6 +2539,17 @@ class WorkspaceTab(ProgMixin, tk.Frame):
         threading.Thread(target=self._build_work, args=(self.repo, name, self.ws), daemon=True).start()
 
     def _build_work(self, repo, name, ws):
+        repo_abs = os.path.abspath(repo)
+        root_abs = os.path.abspath(WORK_ROOT)
+        try:
+            ws_abs = os.path.abspath(ws)
+            inside = (os.path.normcase(ws_abs) != os.path.normcase(root_abs)
+                      and os.path.commonpath([ws_abs, root_abs]) == root_abs)
+        except ValueError:
+            inside = False
+        if not ws or not inside or os.path.normcase(ws_abs) == os.path.normcase(repo_abs):
+            self.after(0, self._build_fail, "工作区路径无效，已阻止写入：%s" % ws)
+            return
         report = os.path.join(TEMP, "_ws_report.json")
         if os.path.exists(report):
             try:
@@ -2536,7 +2634,8 @@ class WorkspaceTab(ProgMixin, tk.Frame):
             self.app.set_status("✘ 源文件解不开：本机连 Python 都没被放行")
             self.app.notice("bad", "工作区未生成：加密客户端没有放行本工具", steps)
             return
-        ok, note = delegate_to_python(paths)
+        child = ["--resume-build", self.repo] if self.repo else None
+        ok, note = delegate_to_python(paths, child)
         if ok:
             self.app.set_status("已自动换成能解密的 Python，正在重启工具…")
             self.app.log(note)
@@ -2894,6 +2993,8 @@ def _python_candidates(require_tk=True):
             add(shutil.which(name))
         except Exception:
             pass
+    # 先试自带的 python：它就在工具目录里，最稳定，也不用老师装环境
+    add(bundled_python())
     for root in (os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""),
                  os.environ.get("ProgramW6432", "")):
         if not root:
@@ -2905,7 +3006,6 @@ def _python_candidates(require_tk=True):
                     add(p)
             except Exception:
                 pass
-    add(bundled_python())
 
     ok = []
     for c in cands:
@@ -3029,7 +3129,8 @@ def _delegate_plan(paths=None, child_args=None, require_tk=True):
                 pass
     except OSError as exc:
         return False, "写出脚本副本失败：%s" % exc, None
-    if child_args:
+    if child_args and any(a in ("--convert", "--selftest", "--head", "--probe", "--diag")
+                          for a in child_args):
         py = _console_variant(py)
     cmd = [py, out, "--delegated"] + list(child_args or [])
     note = "已改用 %s 重新启动工具（原窗口会关闭）。" % py
