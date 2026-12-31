@@ -1,6 +1,6 @@
 @echo off
 rem ---------------------------------------------------------------
-rem  enc-dlp-bridge console converter v1.3.5
+rem  enc-dlp-bridge console converter v1.4.1
 rem  ASCII only on purpose (see launcher notes).
 rem  Runs the conversion without any GUI, so it also works on
 rem  machines where tkinter is missing or broken.
